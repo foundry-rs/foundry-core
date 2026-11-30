@@ -579,3 +579,33 @@ fn export_missing_accepts_distinct_hard_link_names() {
     fs::hard_link(&first, dir.path().join("B.sol")).unwrap();
     source_tree([("A.sol", "same"), ("B.sol", "same")]).export_missing(dir.path()).unwrap();
 }
+
+#[test]
+fn in_place_export_updates_agreeing_hard_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("A.sol");
+    let second = dir.path().join("B.sol");
+    fs::write(&first, "old").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+
+    source_tree([("A.sol", "new"), ("B.sol", "new")]).export_in_place(dir.path()).unwrap();
+    assert_eq!(fs::read(&first).unwrap(), b"new");
+    assert_eq!(fs::read(&second).unwrap(), b"new");
+    fs::write(first, "still linked").unwrap();
+    assert_eq!(fs::read(second).unwrap(), b"still linked");
+}
+
+#[test]
+fn in_place_export_rejects_disagreeing_hard_links_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("A.sol");
+    let second = dir.path().join("B.sol");
+    fs::write(&first, "old").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+
+    let tree = source_tree([("New.sol", "new"), ("A.sol", "one"), ("B.sol", "two")]);
+    let error = tree.export_in_place(dir.path()).unwrap_err();
+    assert!(matches!(error, ExportError::Conflict(path) if path == second));
+    assert_eq!(fs::read(first).unwrap(), b"old");
+    assert!(!dir.path().join("New.sol").exists());
+}

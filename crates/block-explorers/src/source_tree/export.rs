@@ -196,7 +196,7 @@ impl ExistingFile {
         }
 
         let mut staging = HashMap::new();
-        let mut existing_names = HashMap::<_, Vec<PathBuf>>::new();
+        let mut existing_files = HashMap::new();
         let mut pending = Vec::new();
         for (path, contents) in entries {
             let destination = dir.join(&path);
@@ -208,11 +208,14 @@ impl ExistingFile {
             if identical || (self == Self::WriteInPlace && file_type.is_some_and(|ty| ty.is_file()))
             {
                 // The filesystem already resolves aliases for an existing file.
-                let names =
-                    existing_names.entry(file_id(&destination).map_err(io_error)?).or_default();
+                let (expected, names) = existing_files
+                    .entry(file_id(&destination).map_err(io_error)?)
+                    .or_insert_with(|| (contents, Vec::<PathBuf>::new()));
+                if *expected != contents {
+                    return Err(ExportError::Conflict(destination));
+                }
                 for previous in names.iter() {
                     if previous == &destination
-                        || !identical
                         || !distinct_hard_links(previous, &destination).map_err(io_error)?
                     {
                         return Err(ExportError::Conflict(destination));
@@ -330,7 +333,7 @@ fn file_id(path: &Path) -> io::Result<impl Eq + Hash + use<>> {
     id
 }
 
-// Two names for the same file can be skipped independently if they are distinct directory entries.
+// Two names for the same file are distinct hard links only if they are separate directory entries.
 fn distinct_hard_links(first: &Path, second: &Path) -> io::Result<bool> {
     let first = fs::canonicalize(first)?;
     let second = fs::canonicalize(second)?;
