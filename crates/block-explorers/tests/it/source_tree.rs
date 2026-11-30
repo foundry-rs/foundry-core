@@ -11,6 +11,9 @@ use std::os::unix::{
     net::UnixListener,
 };
 
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
 #[test]
 fn metadata_rejects_hidden_contract_roots() {
     for name in ["", ".", "..", ".git", "a/b", "/abs"] {
@@ -577,7 +580,17 @@ fn export_missing_accepts_distinct_hard_link_names() {
     let first = dir.path().join("A.sol");
     fs::write(&first, "same").unwrap();
     fs::hard_link(&first, dir.path().join("B.sol")).unwrap();
-    source_tree([("A.sol", "same"), ("B.sol", "same")]).export_missing(dir.path()).unwrap();
+    let tree = source_tree([("A.sol", "same"), ("B.sol", "same")]);
+    tree.export_missing(dir.path()).unwrap();
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let result = tree.export_missing(dir.path());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }
 
 #[test]
@@ -608,4 +621,38 @@ fn in_place_export_rejects_disagreeing_hard_links_before_writing() {
     assert!(matches!(error, ExportError::Conflict(path) if path == second));
     assert_eq!(fs::read(first).unwrap(), b"old");
     assert!(!dir.path().join("New.sol").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_export_checks_write_access_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.sol");
+    fs::write(&path, "old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    // Privileged users can still open a read-only file for writing.
+    if fs::File::options().write(true).open(&path).is_ok() {
+        return;
+    }
+
+    let result =
+        source_tree([("New.sol", "new"), ("A.sol", "updated")]).export_in_place(dir.path());
+    assert!(matches!(result, Err(ExportError::Io { path: p, source })
+        if p == path && source.kind() == std::io::ErrorKind::PermissionDenied));
+    assert!(!dir.path().join("New.sol").exists());
+    assert_eq!(fs::read(path).unwrap(), b"old");
+}
+
+#[cfg(windows)]
+#[test]
+fn in_place_export_does_not_require_read_access() {
+    const FILE_SHARE_WRITE: u32 = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A.sol");
+    fs::write(&path, "old").unwrap();
+    let writer = fs::File::options().write(true).share_mode(FILE_SHARE_WRITE).open(&path).unwrap();
+    assert!(fs::File::open(&path).is_err());
+    source_tree([("A.sol", "updated")]).export_in_place(dir.path()).unwrap();
+    drop(writer);
+    assert_eq!(fs::read(path).unwrap(), b"updated");
 }

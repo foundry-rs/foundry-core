@@ -18,6 +18,9 @@ use tempfile::{Builder, NamedTempFile, TempDir};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+
 /// Controls how [`SourceTree::export_to`] handles existing files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExportMode {
@@ -221,10 +224,11 @@ impl ExistingFile {
                         return Err(ExportError::Conflict(destination));
                     }
                 }
-                names.push(destination);
                 if !identical {
+                    fs::File::options().write(true).open(&destination).map_err(io_error)?;
                     pending.push((path, contents));
                 }
+                names.push(destination);
                 continue;
             }
 
@@ -328,7 +332,17 @@ fn existing_directory(path: &Path) -> io::Result<(&Path, impl Eq + Hash + use<>)
 fn file_id(path: &Path) -> io::Result<impl Eq + Hash + use<>> {
     #[cfg(unix)]
     let id = fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino()));
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let id = {
+        // Query identity without requesting data access, including for directories.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::File::options()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .and_then(same_file::Handle::from_file)
+    };
+    #[cfg(not(any(unix, windows)))]
     let id = same_file::Handle::from_path(path);
     id
 }
@@ -345,14 +359,26 @@ fn distinct_hard_links(first: &Path, second: &Path) -> io::Result<bool> {
     if file_id(first_parent)? != file_id(second_parent)? {
         return Ok(true);
     }
-    if first.file_name() == second.file_name() {
+    let first_name = first.file_name().expect("a source file has a name");
+    let second_name = second.file_name().expect("a source file has a name");
+    if first_name == second_name {
         return Ok(false);
     }
     // Some filesystems preserve the caller's spelling in canonical paths. Check the stored names.
+    let entries = match fs::read_dir(first_parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            // A writable directory can forbid listing. Probe both names on the same filesystem.
+            let scratch = private_tempdir_in(first_parent)?;
+            fs::File::create_new(scratch.path().join(first_name))?;
+            return Ok(!scratch.path().join(second_name).try_exists()?);
+        }
+        Err(err) => return Err(err),
+    };
     let mut found = 0;
-    for entry in fs::read_dir(first_parent)? {
+    for entry in entries {
         let name = entry?.file_name();
-        if [first.file_name(), second.file_name()].contains(&Some(name.as_os_str())) {
+        if [first_name, second_name].contains(&name.as_os_str()) {
             found += 1;
             if found == 2 {
                 return Ok(true);
