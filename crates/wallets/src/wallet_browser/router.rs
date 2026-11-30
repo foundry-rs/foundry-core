@@ -84,7 +84,23 @@ pub async fn build_router<N: Network>(state: Arc<BrowserWalletState<N>>, port: u
         .route("/logo.png", get(handlers::serve_logo_png))
         .nest("/api", api)
         .layer(security_headers)
+        .layer(middleware::from_fn_with_state(port, require_loopback_host))
         .with_state(state)
+}
+
+/// Rejects requests whose `Host` is not the loopback address and port the bridge serves.
+async fn require_loopback_host(
+    State(port): State<u16>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    if !host.is_some_and(|host| allowed.iter().any(|a| a == host)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    Ok(next.run(req).await)
 }
 
 async fn require_session_token<N: Network>(
@@ -113,4 +129,31 @@ async fn require_session_token<N: Network>(
     }
 
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_network::Ethereum;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_non_loopback_host() {
+        let state = Arc::new(BrowserWalletState::<Ethereum>::new("token".to_string(), false));
+        let router = build_router(state, 9545).await;
+
+        for (host, status) in [
+            ("evil.example:9545", StatusCode::FORBIDDEN),
+            ("127.0.0.1:9546", StatusCode::FORBIDDEN),
+            ("127.0.0.1:9545", StatusCode::OK),
+            ("localhost:9545", StatusCode::OK),
+        ] {
+            let req =
+                Request::get("/main.js").header(header::HOST, host).body(Body::empty()).unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{host}");
+        }
+    }
 }
