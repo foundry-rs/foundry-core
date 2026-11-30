@@ -15,11 +15,11 @@
     "test": "node --experimental-strip-types --test test/*.test.ts"
   },
   "dependencies": {
-    "accounts": "^0.21.1",
-    "ox": "^1.8.16",
+    "accounts": "^1.2.20261123060341",
+    "ox": "^1.8.20",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "viem": "^2.57.20"
+    "viem": "^2.58.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",
