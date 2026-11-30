@@ -583,6 +583,21 @@ fn export_missing_accepts_distinct_hard_link_names() {
     let tree = source_tree([("A.sol", "same"), ("B.sol", "same")]);
     tree.export_missing(dir.path()).unwrap();
 
+    if dir.path().join("a.sol").try_exists().unwrap() {
+        #[cfg(unix)]
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let distinct =
+            source_tree([("a.sol", "same"), ("B.sol", "same")]).export_missing(dir.path());
+        let both_aliases =
+            source_tree([("a.sol", "same"), ("b.sol", "same")]).export_missing(dir.path());
+        let alias = source_tree([("a.sol", "same"), ("A.sol", "same")]).export_missing(dir.path());
+        #[cfg(unix)]
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        distinct.unwrap();
+        both_aliases.unwrap();
+        assert!(matches!(alias, Err(ExportError::Conflict(path)) if path == first));
+    }
+
     #[cfg(unix)]
     {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();

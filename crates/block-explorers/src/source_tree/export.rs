@@ -8,12 +8,20 @@ use std::{
     hash::Hash,
     io::{
         self, BufRead, BufReader,
-        ErrorKind::{AlreadyExists, IsADirectory, NotADirectory},
+        ErrorKind::{AlreadyExists, IsADirectory, NotADirectory, PermissionDenied},
         Write,
     },
     path::{Path, PathBuf},
 };
 use tempfile::{Builder, NamedTempFile, TempDir};
+
+#[cfg(target_os = "linux")]
+use rustix::fs::{Mode, OFlags, open};
+#[cfg(target_os = "linux")]
+use std::{
+    io::ErrorKind::NotFound,
+    os::{fd::AsRawFd, unix::fs::DirEntryExt},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -364,25 +372,72 @@ fn distinct_hard_links(first: &Path, second: &Path) -> io::Result<bool> {
     if first_name == second_name {
         return Ok(false);
     }
+    let probe_names = || {
+        let scratch = private_tempdir_in(first_parent)?;
+        fs::File::create_new(scratch.path().join(first_name))?;
+        Ok(!scratch.path().join(second_name).try_exists()?)
+    };
     // Some filesystems preserve the caller's spelling in canonical paths. Check the stored names.
     let entries = match fs::read_dir(first_parent) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            // A writable directory can forbid listing. Probe both names on the same filesystem.
-            let scratch = private_tempdir_in(first_parent)?;
-            fs::File::create_new(scratch.path().join(first_name))?;
-            return Ok(!scratch.path().join(second_name).try_exists()?);
-        }
+        Err(err) if err.kind() == PermissionDenied => return probe_names(),
         Err(err) => return Err(err),
     };
+    #[cfg(target_os = "linux")]
+    let inode = fs::metadata(&first)?.ino();
+    #[cfg(target_os = "linux")]
+    let mut needs_probe = false;
     let mut found = 0;
     for entry in entries {
-        let name = entry?.file_name();
-        if [first_name, second_name].contains(&name.as_os_str()) {
+        let entry = entry?;
+        let matches = [first_name, second_name].contains(&entry.file_name().as_os_str());
+        #[cfg(target_os = "linux")]
+        let matches = if !matches && entry.ino() == inode && !needs_probe {
+            match matches_link_entry(&entry.path(), [&first, &second]) {
+                Ok(matched) => matched,
+                Err(err) if matches!(err.kind(), NotFound | PermissionDenied) => {
+                    needs_probe = true;
+                    false
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            matches
+        };
+        if matches {
             found += 1;
             if found == 2 {
                 return Ok(true);
             }
+        }
+    }
+    // Without procfs, try the writable-parent probe only if the stored names were inconclusive.
+    #[cfg(target_os = "linux")]
+    if needs_probe {
+        return match probe_names() {
+            Err(err)
+                if matches!(err.kind(), PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        };
+    }
+    Ok(false)
+}
+
+// Casefold lookups can keep the caller's spelling in realpath. Pin the directory entry while
+// looking up each request so aliases share the same kernel dentry, even with a cold cache.
+#[cfg(target_os = "linux")]
+fn matches_link_entry(entry: &Path, requests: [&Path; 2]) -> io::Result<bool> {
+    let open_link = |path: &Path| open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
+    let fd_path = |fd| fs::read_link(format!("/proc/self/fd/{fd}"));
+    let entry = open_link(entry)?;
+    let entry_path = fd_path(entry.as_raw_fd())?;
+    for request in requests {
+        let file = open_link(request)?;
+        if fd_path(file.as_raw_fd())?.file_name() == entry_path.file_name() {
+            return Ok(true);
         }
     }
     Ok(false)
