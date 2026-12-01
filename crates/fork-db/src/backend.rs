@@ -1910,9 +1910,11 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
 
     /// Returns a value the handler already cached without a round trip to it, as the handler
     /// would answer it: it serves cached accounts and slots before anything else. Returns `None`
-    /// while a cache write sent to the handler is not applied, so the read queues behind it.
+    /// while a cache write sent to the handler is not applied, so the read queues behind it, and
+    /// once the handler is gone, so the read fails as a sent request does. A write sent after the
+    /// handler exits is lost, so its key must not be served from the cache.
     fn cached<T>(&self, read: impl FnOnce(&MemDb) -> Option<T>) -> Option<T> {
-        if self.pending_writes.load(Ordering::Acquire) != 0 {
+        if self.pending_writes.load(Ordering::Acquire) != 0 || self.backend.is_closed() {
             return None;
         }
         let value = read(self.cache.0.db())?;
@@ -3386,5 +3388,39 @@ mod tests {
         .expect("cached read waited for the handler")
         .unwrap();
         assert_eq!(cached.unwrap(), U256::from(2));
+    }
+
+    /// Once the handler is gone, reads fail as sent requests do instead of serving the cache, so
+    /// an eviction that could not be sent does not leave the old value readable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_fail_once_the_handler_is_gone() {
+        let target = Address::with_last_byte(1);
+        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let db = BlockchainDb::new(rpc.meta(), None);
+        let (backend, handler) = Backend::new(rpc.provider(), db, Some(123.into()));
+        backend.cache.0.db().accounts.write().insert(target, AccountInfo::default());
+        backend
+            .cache
+            .0
+            .db()
+            .storage
+            .write()
+            .entry(target)
+            .or_default()
+            .insert(U256::ZERO, U256::from(9));
+        drop(handler);
+
+        backend.evict(target, None);
+        backend.evict(target, Some(U256::ZERO));
+        let reader = backend.clone();
+        let (account, slot) = tokio::task::spawn_blocking(move || {
+            (reader.account(target), reader.storage_at(target, U256::ZERO))
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(account, Err(DatabaseError::Send(_))), "{account:?}");
+        assert!(matches!(slot, Err(DatabaseError::Send(_))), "{slot:?}");
+        assert_eq!(backend.pending_writes.load(Ordering::Acquire), 0);
     }
 }
