@@ -18,6 +18,9 @@ use std::{
     str::FromStr,
 };
 
+#[cfg(feature = "svm-solc")]
+use foundry_compilers_core::utils::canonicalized;
+
 /// Extensions acceptable by solc compiler.
 pub const SOLC_EXTENSIONS: &[&str] = &["sol", "yul"];
 
@@ -243,6 +246,16 @@ impl Solc {
     #[cfg(feature = "svm-solc")]
     pub fn svm_home() -> Option<PathBuf> {
         Some(svm::data_dir().to_path_buf())
+    }
+
+    /// Returns whether this binary, after resolving symlinks, is in the
+    /// [svm](https://github.com/roynalnaruto/svm-rs) data directory, where svm installs solc
+    /// releases.
+    ///
+    /// A binary given by path can be any compiler that reports a solc version, such as solx.
+    #[cfg(feature = "svm-solc")]
+    pub(crate) fn is_svm_installed(&self) -> bool {
+        canonicalized(&self.solc).starts_with(canonicalized(svm::data_dir()))
     }
 
     /// Returns the `semver::Version` [svm](https://github.com/roynalnaruto/svm-rs)'s `.global_version` is currently set to.
@@ -952,5 +965,25 @@ mod tests {
         let ver = Version::new(1, 1, 1);
         let res = Solc::find_svm_installed_version(&ver).unwrap();
         assert!(res.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "full")]
+    fn only_binaries_in_svm_dir_are_svm_installed() {
+        let version = Version::new(0, 8, 6);
+        let solc = Solc::find_or_install(&version).unwrap();
+        assert!(solc.is_svm_installed());
+
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("solc");
+        std::fs::copy(&solc.solc, &copy).unwrap();
+        assert!(!Solc::new_with_version(copy, version.clone()).is_svm_installed());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("solc-link");
+            std::os::unix::fs::symlink(&solc.solc, &link).unwrap();
+            assert!(Solc::new_with_version(link, version).is_svm_installed());
+        }
     }
 }
