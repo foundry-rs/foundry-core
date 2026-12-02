@@ -8237,23 +8237,21 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     // the whole input in one run.
     #[cfg(unix)]
     {
+        // The script finds its files next to itself, so no path is quoted in its source.
         let wrapper_dir = tempfile::tempdir().unwrap();
-        let log = wrapper_dir.path().join("runs.log");
+        std::os::unix::fs::symlink(&svm_solc.solc, wrapper_dir.path().join("real-solc")).unwrap();
         let wrapper = wrapper_dir.path().join("solc");
         fs::write(
             &wrapper,
-            format!(
-                "#!/bin/sh\ncase \"$*\" in\n*--standard-json*) echo run >> '{}';;\nesac\nexec '{}' \"$@\"\n",
-                log.display(),
-                svm_solc.solc.display()
-            ),
+            "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$*\" in\n*--standard-json*) echo run >> \"$dir/runs.log\";;\nesac\nexec \"$dir/real-solc\" \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         let wrapped = SolcCompiler::Specific(Solc::new(&wrapper).unwrap());
         let output = wrapped.compile_with_jobs(&input, 2).unwrap();
         assert_eq!(output.contracts, whole.contracts);
-        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let runs = fs::read_to_string(wrapper_dir.path().join("runs.log")).unwrap();
+        assert_eq!(runs.lines().count(), 1);
     }
 }
 
