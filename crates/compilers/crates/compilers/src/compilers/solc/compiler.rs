@@ -225,12 +225,7 @@ impl Solc {
     #[instrument(skip_all)]
     #[cfg(feature = "svm-solc")]
     pub fn find_svm_installed_version(version: &Version) -> Result<Option<Self>> {
-        let version = if version.pre.is_empty() {
-            Version::new(version.major, version.minor, version.patch)
-        } else {
-            // Preserve version if it is a prerelease.
-            version.clone()
-        };
+        let version = Self::svm_version(version);
         let solc = svm::version_binary(&version.to_string());
         if !solc.is_file() {
             return Ok(None);
@@ -259,8 +254,24 @@ impl Solc {
         if dirs::home_dir().is_none() || dirs::data_dir().is_none() {
             return false;
         }
-        let version = Version { pre: self.version.pre.clone(), ..self.version_short() };
-        canonicalized(&self.solc) == canonicalized(svm::version_binary(&version.to_string()))
+        // svm installs a prerelease under its full version, which may include build metadata. A
+        // prerelease binary given by path reports its own build metadata, so also check without it.
+        let solc = canonicalized(&self.solc);
+        let stripped = Version { build: semver::BuildMetadata::EMPTY, ..self.version.clone() };
+        [Self::svm_version(&self.version), stripped]
+            .iter()
+            .any(|version| solc == canonicalized(svm::version_binary(&version.to_string())))
+    }
+
+    /// Returns the version svm installs `version` under: the release without build metadata, or
+    /// the full version for a prerelease.
+    #[cfg(feature = "svm-solc")]
+    fn svm_version(version: &Version) -> Version {
+        if version.pre.is_empty() {
+            Version::new(version.major, version.minor, version.patch)
+        } else {
+            version.clone()
+        }
     }
 
     /// Returns `false`: without svm, no binary is known to be solc.
@@ -330,12 +341,7 @@ impl Solc {
         #[cfg(test)]
         crate::take_solc_installer_lock!(_lock);
 
-        let version = if version.pre.is_empty() {
-            Version::new(version.major, version.minor, version.patch)
-        } else {
-            // Preserve version if it is a prerelease.
-            version.clone()
-        };
+        let version = Self::svm_version(version);
 
         trace!("blocking installing solc version \"{}\"", version);
         crate::report::solc_installation_start(&version);

@@ -8216,7 +8216,8 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     let mut settings = SolcSettings { settings, ..Default::default() };
     settings.cli_settings.base_path = Some(root.clone());
     settings.cli_settings.allow_paths = BTreeSet::from([root]);
-    let solc = SolcCompiler::Specific(Solc::find_or_install(&Version::new(0, 8, 28)).unwrap());
+    let svm_solc = Solc::find_or_install(&Version::new(0, 8, 28)).unwrap();
+    let solc = SolcCompiler::Specific(svm_solc.clone());
     let input = SolcVersionedInput::build(
         sources,
         settings,
@@ -8231,6 +8232,29 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);
     assert_eq!(parts.contracts, whole.contracts);
+
+    // A binary given by path may be another compiler that reports a solc version, which compiles
+    // the whole input in one run.
+    #[cfg(unix)]
+    {
+        let wrapper_dir = tempfile::tempdir().unwrap();
+        let log = wrapper_dir.path().join("runs.log");
+        let wrapper = wrapper_dir.path().join("solc");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--standard-json*) echo run >> '{}';;\nesac\nexec '{}' \"$@\"\n",
+                log.display(),
+                svm_solc.solc.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapped = SolcCompiler::Specific(Solc::new(&wrapper).unwrap());
+        let output = wrapped.compile_with_jobs(&input, 2).unwrap();
+        assert_eq!(output.contracts, whole.contracts);
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
 }
 
 // solc reports error 2449 ("Definition of base has to precede definition of derived contract")
