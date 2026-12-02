@@ -248,14 +248,25 @@ impl Solc {
         Some(svm::data_dir().to_path_buf())
     }
 
-    /// Returns whether this binary, after resolving symlinks, is in the
-    /// [svm](https://github.com/roynalnaruto/svm-rs) data directory, where svm installs solc
-    /// releases.
+    /// Returns whether this binary, after resolving symlinks, is the solc release that
+    /// [svm](https://github.com/roynalnaruto/svm-rs) installs for its version.
     ///
-    /// A binary given by path can be any compiler that reports a solc version, such as solx.
+    /// A binary given by path can be any compiler that reports a solc version, such as solx, even
+    /// when it is stored in svm's data directory.
     #[cfg(feature = "svm-solc")]
     pub(crate) fn is_svm_installed(&self) -> bool {
-        canonicalized(&self.solc).starts_with(canonicalized(svm::data_dir()))
+        // svm panics when it cannot find the home or data directory.
+        if dirs::home_dir().is_none() || dirs::data_dir().is_none() {
+            return false;
+        }
+        let version = Version { pre: self.version.pre.clone(), ..self.version_short() };
+        canonicalized(&self.solc) == canonicalized(svm::version_binary(&version.to_string()))
+    }
+
+    /// Returns `false`: without svm, no binary is known to be solc.
+    #[cfg(not(feature = "svm-solc"))]
+    pub(crate) const fn is_svm_installed(&self) -> bool {
+        false
     }
 
     /// Returns the `semver::Version` [svm](https://github.com/roynalnaruto/svm-rs)'s `.global_version` is currently set to.
@@ -969,19 +980,20 @@ mod tests {
 
     #[test]
     #[cfg(feature = "full")]
-    fn only_binaries_in_svm_dir_are_svm_installed() {
+    fn only_svm_installed_solc_is_svm_installed() {
         let version = Version::new(0, 8, 6);
         let solc = Solc::find_or_install(&version).unwrap();
         assert!(solc.is_svm_installed());
 
-        let dir = tempfile::tempdir().unwrap();
-        let copy = dir.path().join("solc");
-        std::fs::copy(&solc.solc, &copy).unwrap();
-        assert!(!Solc::new_with_version(copy, version.clone()).is_svm_installed());
+        // Another binary in svm's data directory, such as a custom compiler stored there.
+        let copy = tempfile::NamedTempFile::new_in(solc.solc.parent().unwrap()).unwrap();
+        std::fs::copy(&solc.solc, copy.path()).unwrap();
+        assert!(!Solc::new_with_version(copy.path(), version.clone()).is_svm_installed());
 
         #[cfg(unix)]
         {
-            let link = dir.path().join("solc-link");
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("solc");
             std::os::unix::fs::symlink(&solc.solc, &link).unwrap();
             assert!(Solc::new_with_version(link, version).is_svm_installed());
         }
