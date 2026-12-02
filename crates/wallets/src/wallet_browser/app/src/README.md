@@ -12,9 +12,8 @@ pnpm dev
 
 When running Foundry, pass the `--browser-disable-open` and `--browser-development` flags.
 
-Vite proxies `/api` to the server on the default port 9545, so do not pass `--browser-port`. The
-`--browser-development` flag disables the session token check, since the page Vite serves has no
-token.
+The `--browser-development` flag disables certain security policies, allowing the Rust server to
+accept connections from Vite at `localhost:5173`.
 
 ## Production bundle
 

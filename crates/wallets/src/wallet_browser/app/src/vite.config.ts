@@ -5,8 +5,7 @@ export default defineConfig({
   plugins: [react()],
   // `pnpm dev` serves the app from Vite, so forward API calls to a server on the default port.
   server: {
-    // Leave CORS to the Rust server: Vite's default allows any loopback origin and answers
-    // preflights itself, which would let other local pages use the proxied API.
+    // Leave CORS to the Rust server; Vite's default allows any loopback origin.
     cors: false,
     proxy: {
       "/api": { target: "http://127.0.0.1:9545", changeOrigin: true },
