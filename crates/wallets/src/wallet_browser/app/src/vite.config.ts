@@ -3,6 +3,12 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   plugins: [react()],
+  // `pnpm dev` serves the app from Vite, so forward API calls to a server on the default port.
+  server: {
+    proxy: {
+      "/api": { target: "http://127.0.0.1:9545", changeOrigin: true },
+    },
+  },
   build: {
     outDir: "../assets",
     emptyOutDir: true,
