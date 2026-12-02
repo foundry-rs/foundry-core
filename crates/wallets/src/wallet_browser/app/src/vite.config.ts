@@ -8,7 +8,13 @@ export default defineConfig({
     // Leave CORS to the Rust server; Vite's default allows any loopback origin.
     cors: false,
     proxy: {
-      "/api": { target: "http://127.0.0.1:9545", changeOrigin: true },
+      "/api": {
+        target: "http://127.0.0.1:9545",
+        changeOrigin: true,
+        // Answer 404 to non-loopback clients, such as LAN devices when Vite runs with `--host`.
+        bypass: (req) =>
+          /^(127\.|::1$|::ffff:127\.)/.test(req.socket.remoteAddress ?? "") ? undefined : false,
+      },
     },
   },
   build: {
