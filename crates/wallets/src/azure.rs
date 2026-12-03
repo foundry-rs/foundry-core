@@ -28,9 +28,15 @@ use std::{
 /// SDK's retries.
 const MANAGED_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum time to wait for the first Azure CLI or Azure Developer CLI token.
+///
+/// The SDK runs these tools without a time limit, so a hung tool would otherwise block forever.
+const DEVELOPER_TOOLS_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Returns the credential used to authenticate Azure Key Vault requests.
 ///
-/// The credential is selected from the environment once per process, in this order:
+/// The credential is selected from the environment once per process, in this order, ignoring
+/// empty variables:
 /// 1. A service principal secret, when `AZURE_CLIENT_SECRET` is set. Requires `AZURE_TENANT_ID` and
 ///    `AZURE_CLIENT_ID`.
 /// 2. Workload identity, when `AZURE_FEDERATED_TOKEN_FILE` is set. Requires `AZURE_TENANT_ID` and
@@ -52,6 +58,7 @@ pub(crate) fn credential() -> azure_core::Result<Arc<dyn TokenCredential>> {
 fn credential_from_env(
     env: impl Fn(&str) -> Option<String>,
 ) -> azure_core::Result<Arc<dyn TokenCredential>> {
+    let env = |key: &str| env(key).filter(|value| !value.is_empty());
     let required = |key: &str| {
         env(key).ok_or_else(|| {
             azure_core::Error::with_message(
@@ -75,7 +82,12 @@ fn credential_from_env(
         }))?);
     }
 
-    let mut sources: Vec<Arc<dyn TokenCredential>> = vec![DeveloperToolsCredential::new(None)?];
+    let mut sources: Vec<Arc<dyn TokenCredential>> = vec![Arc::new(TimeoutCredential {
+        inner: DeveloperToolsCredential::new(None)?,
+        name: "Azure CLI and Azure Developer CLI",
+        timeout: DEVELOPER_TOOLS_TIMEOUT,
+        responded: AtomicBool::new(false),
+    })];
     // Managed identity is unsupported in some environments, e.g. Azure Cloud Shell, where the
     // developer tools still work.
     match ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions {
@@ -84,6 +96,7 @@ fn credential_from_env(
     })) {
         Ok(managed_identity) => sources.push(Arc::new(TimeoutCredential {
             inner: managed_identity,
+            name: "managed identity",
             timeout: MANAGED_IDENTITY_TIMEOUT,
             responded: AtomicBool::new(false),
         })),
@@ -132,6 +145,8 @@ impl TokenCredential for ChainedCredential {
 #[derive(Debug)]
 struct TimeoutCredential {
     inner: Arc<dyn TokenCredential>,
+    /// The source name used in the timeout error.
+    name: &'static str,
     timeout: Duration,
     /// Whether the source has returned a token, after which requests are no longer timed out.
     responded: AtomicBool,
@@ -153,7 +168,7 @@ impl TokenCredential for TimeoutCredential {
             .map_err(|_| {
                 azure_core::Error::with_message(
                     ErrorKind::Credential,
-                    format!("managed identity timed out after {} seconds", self.timeout.as_secs()),
+                    format!("{} timed out after {} seconds", self.name, self.timeout.as_secs()),
                 )
             })??;
         self.responded.store(true, Ordering::Relaxed);
@@ -240,6 +255,7 @@ mod tests {
     fn timeout(inner: Arc<MockSource>, responded: bool) -> TimeoutCredential {
         TimeoutCredential {
             inner,
+            name: "managed identity",
             timeout: Duration::from_secs(10),
             responded: AtomicBool::new(responded),
         }
@@ -294,5 +310,7 @@ mod tests {
         let token_file = ("AZURE_FEDERATED_TOKEN_FILE", token_file.path().to_str().unwrap());
         credential_from_env(env(&[token_file, tenant, client])).unwrap();
         credential_from_env(env(&[])).unwrap();
+        // An empty secret falls back to the developer tools instead of requiring a tenant ID.
+        credential_from_env(env(&[("AZURE_CLIENT_SECRET", "")])).unwrap();
     }
 }
