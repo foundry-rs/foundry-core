@@ -311,11 +311,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
     fn references_build(&self, build_id: &str) -> bool {
         self.entries().any(|e| {
             e.coverage_build_id.as_deref() == Some(build_id)
-                || e.artifacts
-                    .values()
-                    .flat_map(|a| a.values())
-                    .flat_map(|a| a.values())
-                    .any(|a| a.build_id == build_id)
+                || e.artifacts().any(|a| a.build_id == build_id)
         })
     }
 
@@ -1211,6 +1207,14 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             }
         }
 
+        // Files without artifacts have an output only in instrumented builds: their coverage maps.
+        let coverage_changed = dirty_profiles.iter().any(|profile| {
+            self.cache.profiles.get(profile).is_some_and(|settings| settings.instruments_coverage())
+                || existing_profiles
+                    .get(profile.as_str())
+                    .is_some_and(|settings| settings.instruments_coverage())
+        });
+
         for profile in &dirty_profiles {
             trace!(profile, "removing dirty profile and artifacts");
             self.cache.profiles.remove(profile);
@@ -1231,11 +1235,12 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         }
 
         self.cache.files.retain(|_, entry| {
-            // keep entries which already had no artifacts; a settings change recompiles them
-            // because their coverage map depends on the settings
+            // keep entries which already had no artifacts; a settings change recompiles those with
+            // a coverage map, or all of them when instrumentation is involved, because the map
+            // depends on the settings
             if !dirty_profiles.is_empty() {
-                entry.coverage_build_id = None;
-                if entry.artifacts.is_empty() {
+                let had_map = entry.coverage_build_id.take().is_some();
+                if (had_map || coverage_changed) && entry.artifacts.is_empty() {
                     entry.seen_by_compiler = false;
                 }
             }

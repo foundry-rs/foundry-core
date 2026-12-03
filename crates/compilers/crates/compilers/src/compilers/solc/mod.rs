@@ -583,6 +583,13 @@ impl CompilerSettings for SolcSettings {
 
         satisfies
     }
+
+    fn instruments_coverage(&self) -> bool {
+        self.settings
+            .solar
+            .as_ref()
+            .is_some_and(|solar| solar.unstable.iter().any(|flag| flag == "instrument-coverage"))
+    }
 }
 
 impl SourceParser for SolParser {

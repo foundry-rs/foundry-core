@@ -4651,14 +4651,21 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
     tmp.project_mut().build_info = true;
     // Without AST output, a file of free functions produces no artifacts.
     tmp.project_mut().settings.solc.output_selection = OutputSelection::default_output_selection();
-    tmp.add_source(
-        "Free",
-        "pragma solidity ^0.8.10; function free() pure returns (uint) { return 1; }",
-    )
-    .unwrap();
+    let free = tmp
+        .add_source(
+            "Free",
+            "pragma solidity ^0.8.10; function free() pure returns (uint) { return 1; }",
+        )
+        .unwrap();
     // Its artifact keeps the first build info alive.
     let contract = tmp.add_source("C", "pragma solidity ^0.8.10; contract C {}").unwrap();
     tmp.compile().unwrap().assert_success();
+
+    // A settings change leaves the file alone while it has no coverage map.
+    tmp.project_mut().settings.solc.optimizer.runs = Some(1);
+    let compiled = tmp.compile().unwrap();
+    compiled.assert_success();
+    assert!(compiled.output().sources.find_file(&free).is_none());
 
     let cache_path = tmp.project().cache_path().to_path_buf();
     let set_coverage_build_id = |id: Option<&str>| {
