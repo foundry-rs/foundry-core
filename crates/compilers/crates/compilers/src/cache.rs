@@ -1208,11 +1208,10 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         }
 
         // Files without artifacts have an output only in instrumented builds: their coverage maps.
-        let coverage_changed = dirty_profiles.iter().any(|profile| {
+        // So they recompile when a dirty profile was instrumented, or when an instrumented profile
+        // is added, which includes dirty profiles.
+        let mut coverage_changed = dirty_profiles.iter().any(|profile| {
             self.cache.profiles.get(profile).is_some_and(|settings| settings.instruments_coverage())
-                || existing_profiles
-                    .get(profile.as_str())
-                    .is_some_and(|settings| settings.instruments_coverage())
         });
 
         for profile in &dirty_profiles {
@@ -1230,6 +1229,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         for (profile, settings) in existing_profiles {
             if !self.cache.profiles.contains_key(profile) {
                 trace!(profile, "adding new profile");
+                coverage_changed |= settings.instruments_coverage();
                 self.cache.profiles.insert(profile.to_string(), settings.clone());
             }
         }
@@ -1238,7 +1238,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             // keep entries which already had no artifacts; a settings change recompiles those with
             // a coverage map, or all of them when instrumentation is involved, because the map
             // depends on the settings
-            if !dirty_profiles.is_empty() {
+            if !dirty_profiles.is_empty() || coverage_changed {
                 let had_map = entry.coverage_build_id.take().is_some();
                 if (had_map || coverage_changed) && entry.artifacts.is_empty() {
                     entry.seen_by_compiler = false;

@@ -24,8 +24,8 @@ use foundry_compilers::{
 use foundry_compilers_artifacts::{
     BytecodeHash, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion, FunctionDebugData,
     Libraries, MethodDoc, ModelCheckerEngine::CHC, ModelCheckerSettings, Settings, Severity,
-    SolcInput, Source, Sources, UserDoc, UserDocNotice, output_selection::OutputSelection,
-    remappings::Remapping,
+    SolarSettings, SolcInput, Source, Sources, UserDoc, UserDocNotice,
+    output_selection::OutputSelection, remappings::Remapping,
 };
 use foundry_compilers_core::{
     error::{Result, SolcError},
@@ -42,7 +42,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use svm::{Platform, platform};
@@ -4706,6 +4706,76 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
     assert!(compiled.builds().all(|(id, _)| *id != build_id));
     set_coverage_build_id(None);
     assert!(!build_info.exists());
+}
+
+#[test]
+fn new_instrumented_profile_recompiles_artifactless_files() {
+    /// Records whether the free-function file reaches the compiler, and drops the Solar settings
+    /// that solc rejects.
+    #[derive(Debug)]
+    struct SeesFree(Arc<AtomicBool>);
+
+    impl Preprocessor<MultiCompiler> for SeesFree {
+        fn preprocess(
+            &self,
+            _compiler: &MultiCompiler,
+            input: &mut MultiCompilerInput,
+            _paths: &ProjectPathsConfig<MultiCompilerLanguage>,
+            _mocks: &mut HashSet<PathBuf>,
+        ) -> foundry_compilers::error::Result<()> {
+            let MultiCompilerInput::Solc(input) = input else { return Ok(()) };
+            if input.input.sources.contains_key(Path::new("src/Free.sol")) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+            input.input.settings.solar = None;
+            Ok(())
+        }
+    }
+
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    // Without AST output, a file of free functions produces no artifacts.
+    tmp.project_mut().settings.solc.output_selection = OutputSelection::default_output_selection();
+    let free = tmp
+        .add_source(
+            "Free",
+            "pragma solidity ^0.8.10; function free() pure returns (uint) { return 1; }",
+        )
+        .unwrap();
+    tmp.add_source("C", "pragma solidity ^0.8.10; contract C {}").unwrap();
+    let compiles_free = |tmp: &TempProject<MultiCompiler>| {
+        let seen = Arc::new(AtomicBool::new(false));
+        ProjectCompiler::new(tmp.project())
+            .unwrap()
+            .with_preprocessor(SeesFree(seen.clone()))
+            .compile()
+            .unwrap()
+            .assert_success();
+        seen.load(Ordering::Relaxed)
+    };
+    assert!(compiles_free(&tmp));
+    assert!(!compiles_free(&tmp));
+
+    // A new instrumented profile that the file selects needs its coverage map.
+    let mut coverage = tmp.project().settings.clone();
+    coverage.solc.optimizer.enabled = Some(true);
+    coverage.solc.optimizer.runs = Some(10000);
+    coverage.solc.settings.solar =
+        Some(SolarSettings { unstable: vec!["instrument-coverage".into()] });
+    tmp.project_mut().additional_settings.insert("coverage".to_string(), coverage);
+    tmp.project_mut().restrictions.insert(
+        free,
+        RestrictionsWithVersion {
+            restrictions: MultiCompilerRestrictions {
+                solc: SolcRestrictions {
+                    optimizer_runs: Restriction { min: Some(10000), ..Default::default() },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            version: None,
+        },
+    );
+    assert!(compiles_free(&tmp));
 }
 
 #[test]
