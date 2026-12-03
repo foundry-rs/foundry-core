@@ -990,18 +990,20 @@ mod tests {
         let version = Version::new(0, 8, 6);
         let solc = Solc::find_or_install(&version).unwrap();
         assert!(solc.is_svm_installed());
+        // Given by path, the binary reports its version with build metadata.
+        assert!(Solc::new(&solc.solc).unwrap().is_svm_installed());
 
         // Another binary in svm's data directory, such as a custom compiler stored there.
         let copy = tempfile::NamedTempFile::new_in(solc.solc.parent().unwrap()).unwrap();
         std::fs::copy(&solc.solc, copy.path()).unwrap();
-        assert!(!Solc::new_with_version(copy.path(), version.clone()).is_svm_installed());
+        assert!(!Solc::new_with_version(copy.path(), version).is_svm_installed());
 
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir().unwrap();
             let link = dir.path().join("solc");
             std::os::unix::fs::symlink(&solc.solc, &link).unwrap();
-            assert!(Solc::new_with_version(link, version).is_svm_installed());
+            assert!(Solc::new(link).unwrap().is_svm_installed());
         }
     }
 }
