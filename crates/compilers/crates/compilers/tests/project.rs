@@ -2107,6 +2107,40 @@ fn can_compile_dapp_invalidate_changed_cached_imports() {
 }
 
 #[test]
+fn can_compile_dapp_detect_changes_in_file_remapped_imports() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project
+        .paths_mut()
+        .remappings
+        .push(Remapping::from_str("lib/dep/Math.sol=src/Math.sol").unwrap());
+
+    project.add_lib("dep/Math", "pragma solidity ^0.8.10; contract Math {}").unwrap();
+    project
+        .add_lib("dep/Lib", "pragma solidity ^0.8.10; import './Math.sol'; contract Lib is Math {}")
+        .unwrap();
+    project
+        .add_source(
+            "UsesLib",
+            "pragma solidity ^0.8.10; import '../lib/dep/Lib.sol'; contract UsesLib is Lib {}",
+        )
+        .unwrap();
+    project.add_source("Math", "pragma solidity ^0.8.10; contract Math {}").unwrap();
+    project.compile().unwrap().assert_success();
+    assert!(project.compile().unwrap().is_unchanged());
+
+    project.add_source("Math", "pragma solidity ^0.8.10; contract Math { uint256 x; }").unwrap();
+    let compiled = project.compile().unwrap();
+    compiled.assert_success();
+    assert!(compiled.compiled_artifacts().find_first("UsesLib").is_some());
+
+    let cache = CompilerCache::<MultiCompilerSettings>::read(project.cache_path()).unwrap();
+    assert_eq!(
+        cache.files[Path::new("lib/dep/Lib.sol")].imports,
+        BTreeSet::from([PathBuf::from("src/Math.sol")])
+    );
+}
+
+#[test]
 fn can_compile_dapp_detect_swapped_remapping_bindings() {
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     let lib = project.paths().libraries[0].clone();
@@ -8405,7 +8439,8 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     let mut settings = SolcSettings { settings, ..Default::default() };
     settings.cli_settings.base_path = Some(root.clone());
     settings.cli_settings.allow_paths = BTreeSet::from([root]);
-    let solc = SolcCompiler::Specific(Solc::find_or_install(&Version::new(0, 8, 28)).unwrap());
+    let svm_solc = Solc::find_or_install(&Version::new(0, 8, 28)).unwrap();
+    let solc = SolcCompiler::Specific(svm_solc.clone());
     let input = SolcVersionedInput::build(
         sources,
         settings,
@@ -8420,6 +8455,27 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);
     assert_eq!(parts.contracts, whole.contracts);
+
+    // A binary given by path may be another compiler that reports a solc version, which compiles
+    // the whole input in one run.
+    #[cfg(unix)]
+    {
+        // The script finds its files next to itself, so no path is quoted in its source.
+        let wrapper_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&svm_solc.solc, wrapper_dir.path().join("real-solc")).unwrap();
+        let wrapper = wrapper_dir.path().join("solc");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$*\" in\n*--standard-json*) echo run >> \"$dir/runs.log\";;\nesac\nexec \"$dir/real-solc\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapped = SolcCompiler::Specific(Solc::new(&wrapper).unwrap());
+        let output = wrapped.compile_with_jobs(&input, 2).unwrap();
+        assert_eq!(output.contracts, whole.contracts);
+        let runs = fs::read_to_string(wrapper_dir.path().join("runs.log")).unwrap();
+        assert_eq!(runs.lines().count(), 1);
+    }
 }
 
 // solc reports error 2449 ("Definition of base has to precede definition of derived contract")
