@@ -4710,6 +4710,17 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
 
 #[test]
 fn new_instrumented_profile_recompiles_artifactless_files() {
+    selecting_instrumented_profile_recompiles_artifactless_files(false);
+}
+
+#[test]
+fn existing_instrumented_profile_recompiles_artifactless_files() {
+    selecting_instrumented_profile_recompiles_artifactless_files(true);
+}
+
+/// A file without artifacts that starts selecting an instrumented profile, which exists from the
+/// first build when `existing` is set, compiles again to get its coverage map.
+fn selecting_instrumented_profile_recompiles_artifactless_files(existing: bool) {
     /// Records whether the free-function file reaches the compiler, and drops the Solar settings
     /// that solc rejects.
     #[derive(Debug)]
@@ -4742,6 +4753,14 @@ fn new_instrumented_profile_recompiles_artifactless_files() {
         )
         .unwrap();
     tmp.add_source("C", "pragma solidity ^0.8.10; contract C {}").unwrap();
+    let mut coverage = tmp.project().settings.clone();
+    coverage.solc.optimizer.enabled = Some(true);
+    coverage.solc.optimizer.runs = Some(10000);
+    coverage.solc.settings.solar =
+        Some(SolarSettings { unstable: vec!["instrument-coverage".into()] });
+    if existing {
+        tmp.project_mut().additional_settings.insert("coverage".to_string(), coverage.clone());
+    }
     let compiles_free = |tmp: &TempProject<MultiCompiler>| {
         let seen = Arc::new(AtomicBool::new(false));
         ProjectCompiler::new(tmp.project())
@@ -4755,12 +4774,7 @@ fn new_instrumented_profile_recompiles_artifactless_files() {
     assert!(compiles_free(&tmp));
     assert!(!compiles_free(&tmp));
 
-    // A new instrumented profile that the file selects needs its coverage map.
-    let mut coverage = tmp.project().settings.clone();
-    coverage.solc.optimizer.enabled = Some(true);
-    coverage.solc.optimizer.runs = Some(10000);
-    coverage.solc.settings.solar =
-        Some(SolarSettings { unstable: vec!["instrument-coverage".into()] });
+    // An instrumented profile that the file selects gives it a coverage map.
     tmp.project_mut().additional_settings.insert("coverage".to_string(), coverage);
     tmp.project_mut().restrictions.insert(
         free,

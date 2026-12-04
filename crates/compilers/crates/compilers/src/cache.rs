@@ -1017,6 +1017,19 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing coverage build info");
         }
 
+        // An instrumented profile gives every Solidity file a coverage map, which a file compiled
+        // with another profile lacks.
+        if entry.coverage_build_id.is_none()
+            && file.extension().is_some_and(|extension| extension == "sol")
+            && self
+                .cache
+                .profiles
+                .get(profile)
+                .is_some_and(|settings| settings.instruments_coverage())
+        {
+            return Err("missing coverage map");
+        }
+
         // only check artifact's existence if the file generated artifacts.
         // e.g. a solidity file consisting only of import statements (like interfaces that
         // re-export) do not create artifacts
