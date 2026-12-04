@@ -647,6 +647,13 @@ impl SourceParser for SolParser {
         &mut self,
         sources: &mut Sources,
     ) -> Result<Vec<(PathBuf, Node<Self::ParsedSource>)>> {
+        // The first parse builds the session's thread pool. A worker parses whole files, so
+        // workers beyond the number of input files only spawn, wake up and spin, which costs
+        // more than the parse itself in a small project.
+        if self.compiler.sess().source_map().is_empty() {
+            let threads = self.compiler.sess().threads().min(sources.len()).max(1);
+            self.compiler.sess_mut().opts.threads = threads.into();
+        }
         self.compiler.enter_mut(|compiler| {
             let mut pcx = compiler.parse();
             pcx.set_resolve_imports(false);
