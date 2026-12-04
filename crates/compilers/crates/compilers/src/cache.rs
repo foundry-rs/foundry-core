@@ -1107,10 +1107,15 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                     if visited.insert(import) {
                         pending.push(import);
                         let file = edges.node_path(import);
-                        if !sources.contains_key(file)
-                            && let Ok(source) = Source::read(file)
-                        {
-                            sources.insert(file.to_path_buf(), source);
+                        if !sources.contains_key(file) {
+                            if let Ok(source) = Source::read(file) {
+                                sources.insert(file.to_path_buf(), source);
+                            } else {
+                                // A file that only exists in memory, as with
+                                // `ProjectCompiler::with_sources`, has no cache entry. Mark it
+                                // dirty so that its importers compile again.
+                                self.dirty_sources.insert(file.to_path_buf());
+                            }
                         }
                     }
                 }
