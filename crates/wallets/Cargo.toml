@@ -75,7 +75,7 @@ serde_json.workspace = true
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "test-util"] }
+tokio = { workspace = true, features = ["macros"] }
 
 [features]
 browser = ["dep:axum", "dep:tokio", "dep:uuid", "dep:webbrowser", "dep:tower", "dep:tower-http"]
@@ -83,5 +83,5 @@ tempo = []
 aws-kms = ["dep:alloy-signer-aws", "dep:aws-config"]
 gcp-kms = ["dep:alloy-signer-gcp"]
 turnkey = ["dep:alloy-signer-turnkey"]
-azure-key-vault = ["dep:alloy-signer-azure", "tokio/time"]
+azure-key-vault = ["dep:alloy-signer-azure", "tokio/process", "tokio/time"]
 touch-id = ["dep:tempfile"]

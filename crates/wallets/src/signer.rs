@@ -33,7 +33,7 @@ use alloy_signer_gcp::{
 use alloy_signer_turnkey::TurnkeySigner;
 
 #[cfg(feature = "azure-key-vault")]
-use alloy_signer_azure::{AzureSigner, AzureSignerError};
+use alloy_signer_azure::{AzureSigner, azure_core::credentials::TokenCredential};
 
 pub type Result<T> = std::result::Result<T, WalletSignerError>;
 
@@ -214,16 +214,11 @@ impl WalletSigner {
     ///
     /// The credential is resolved from the environment: a service principal secret
     /// (`AZURE_CLIENT_SECRET`), workload identity (`AZURE_FEDERATED_TOKEN_FILE`), or else the
-    /// Azure CLI or Azure Developer CLI, followed by a managed identity.
+    /// Azure CLI or Azure Developer CLI.
     pub async fn from_azure(key_id: String) -> Result<Self> {
         #[cfg(feature = "azure-key-vault")]
         {
-            let credential =
-                crate::azure::credential().map_err(|e| Box::new(AzureSignerError::from(e)))?;
-            let signer = AzureSigner::from_key_id(&key_id, credential, None, None)
-                .await
-                .map_err(Box::new)?;
-            Ok(Self::Azure(signer))
+            Self::from_azure_with_credential(&key_id, crate::azure::credential()?).await
         }
 
         #[cfg(not(feature = "azure-key-vault"))]
@@ -231,6 +226,17 @@ impl WalletSigner {
             let _ = key_id;
             Err(WalletSignerError::azure_unsupported())
         }
+    }
+
+    /// Creates an Azure Key Vault signer using a credential shared by the wallet options.
+    #[cfg(feature = "azure-key-vault")]
+    pub(crate) async fn from_azure_with_credential(
+        key_id: &str,
+        credential: Arc<dyn TokenCredential>,
+    ) -> Result<Self> {
+        let signer =
+            AzureSigner::from_key_id(key_id, credential, None, None).await.map_err(Box::new)?;
+        Ok(Self::Azure(signer))
     }
 
     pub fn from_private_key(private_key: &B256) -> Result<Self> {

@@ -462,11 +462,13 @@ impl MultiWalletOpts {
         #[cfg(feature = "aws-kms")]
         if self.aws {
             let mut wallets = vec![];
-            for key in key_ids_from_env(
-                |key| std::env::var(key).ok(),
-                "AWS_KMS_KEY_IDS",
-                "AWS_KMS_KEY_ID",
-            )? {
+            let aws_keys = std::env::var("AWS_KMS_KEY_IDS")
+                .or(std::env::var("AWS_KMS_KEY_ID"))?
+                .split(',')
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>();
+
+            for key in aws_keys {
                 let aws_signer = WalletSigner::from_aws(key).await?;
                 wallets.push(aws_signer)
             }
@@ -536,12 +538,17 @@ impl MultiWalletOpts {
         #[cfg(feature = "azure-key-vault")]
         if self.azure {
             let mut wallets = vec![];
-            for key_id in key_ids_from_env(
-                |key| std::env::var(key).ok(),
-                "AZURE_KEY_VAULT_KEY_IDS",
-                "AZURE_KEY_VAULT_KEY_ID",
-            )? {
-                let azure_signer = WalletSigner::from_azure(key_id).await?;
+            let azure_keys = std::env::var("AZURE_KEY_VAULT_KEY_IDS")
+                .or(std::env::var("AZURE_KEY_VAULT_KEY_ID"))?
+                .split(',')
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>();
+
+            // One credential for all keys, so the CLI tool is selected once.
+            let credential = crate::azure::credential()?;
+            for key_id in azure_keys {
+                let azure_signer =
+                    WalletSigner::from_azure_with_credential(&key_id, credential.clone()).await?;
                 wallets.push(azure_signer);
             }
 
@@ -566,30 +573,6 @@ impl MultiWalletOpts {
     pub async fn browser_signer<N: Network>(&self) -> Result<Option<BrowserSigner<N>>> {
         self.browser.run().await
     }
-}
-
-/// Reads comma-separated key identifiers from `ids_var`, falling back to the single `id_var`.
-///
-/// Whitespace around identifiers and empty entries are ignored, and a blank `ids_var` falls back to
-/// `id_var`. At least one identifier is required.
-#[cfg(any(feature = "aws-kms", feature = "azure-key-vault"))]
-fn key_ids_from_env(
-    env: impl Fn(&str) -> Option<String>,
-    ids_var: &str,
-    id_var: &str,
-) -> Result<Vec<String>> {
-    let ids = env(ids_var)
-        .filter(|ids| !ids.trim().is_empty())
-        .or_else(|| env(id_var))
-        .unwrap_or_default();
-    let ids = ids
-        .split(',')
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    eyre::ensure!(!ids.is_empty(), "{ids_var} or {id_var} must be set to at least one key ID");
-    Ok(ids)
 }
 
 #[cfg(test)]
@@ -787,29 +770,5 @@ mod tests {
         let args = args.unwrap();
         assert_eq!(args.keystore_password_files, Some(vec!["/path/to/password-file".to_string()]));
         assert_eq!(args.private_keys.map(|keys| keys.len()), Some(1));
-    }
-
-    #[test]
-    #[cfg(any(feature = "aws-kms", feature = "azure-key-vault"))]
-    fn key_ids_prefer_list() {
-        let key_ids = |vars: &[(&str, &str)]| {
-            let env = |key: &str| {
-                vars.iter().find(|(name, _)| *name == key).map(|(_, value)| value.to_string())
-            };
-            key_ids_from_env(env, "KEY_IDS", "KEY_ID").map_err(|err| err.to_string())
-        };
-
-        assert_eq!(key_ids(&[("KEY_ID", "single")]).unwrap(), ["single"]);
-        assert_eq!(key_ids(&[("KEY_ID", "single"), ("KEY_IDS", " ")]).unwrap(), ["single"]);
-        assert_eq!(
-            key_ids(&[("KEY_ID", "single"), ("KEY_IDS", "first, second,")]).unwrap(),
-            ["first", "second"]
-        );
-        for vars in [&[][..], &[("KEY_IDS", " , ")]] {
-            assert_eq!(
-                key_ids(vars).unwrap_err(),
-                "KEY_IDS or KEY_ID must be set to at least one key ID"
-            );
-        }
     }
 }
