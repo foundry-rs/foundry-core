@@ -3,9 +3,8 @@
 use crate::{
     ArtifactFile, ArtifactOutput, Artifacts, ArtifactsMap, Graph, OutputContext, Project,
     ProjectPaths, ProjectPathsConfig, SourceCompilationKind, SourceParser,
-    buildinfo::RawBuildInfo,
     compilers::{Compiler, CompilerSettings, Language},
-    output::Builds,
+    output::{AggregatedCompilerOutput, Builds},
     project::{
         NativeDependencyContexts, NativeDependencyState, NativeDependencyUpdates, Preprocessor,
         collapse_native_dependency_contexts,
@@ -310,7 +309,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
     /// Returns whether an artifact or coverage map of any entry links to the build info.
     fn references_build(&self, build_id: &str) -> bool {
         self.entries().any(|e| {
-            e.coverage_build_id.as_deref() == Some(build_id)
+            e.coverage_builds.values().any(|id| id == build_id)
                 || e.artifacts().any(|a| a.build_id == build_id)
         })
     }
@@ -516,6 +515,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
     /// objects, so we are basically just partially deserializing build infos here.
     ///
     /// [BuildContext]: crate::buildinfo::BuildContext
+    /// [RawBuildInfo]: crate::buildinfo::RawBuildInfo
     #[instrument(skip_all)]
     pub fn read_builds<L: Language>(&self, build_info_dir: &Path) -> Result<Builds<L>> {
         use rayon::prelude::*;
@@ -631,12 +631,12 @@ pub struct CacheEntry {
     /// If this is false, then artifacts are definitely empty and it should be compiled if we may
     /// need artifacts.
     pub seen_by_compiler: bool,
-    /// The build whose build info holds this file's instrumented coverage map.
+    /// The builds whose build infos hold this file's instrumented coverage maps, by profile.
     ///
-    /// It keeps that build info when the file produces no artifacts, such as a file of free
-    /// functions, so a warm build still serves the map.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coverage_build_id: Option<String>,
+    /// They keep those build infos when the file produces no artifacts, such as a file of free
+    /// functions, so a warm build still serves the maps. A map depends on its profile's settings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coverage_builds: BTreeMap<String, String>,
 }
 
 impl CacheEntry {
@@ -895,7 +895,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             // artifacts remain empty until we received the compiler output
             artifacts: Default::default(),
             seen_by_compiler: false,
-            coverage_build_id: None,
+            coverage_builds: BTreeMap::new(),
         };
 
         self.cache.files.insert(file, entry);
@@ -1013,13 +1013,14 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing cache entry");
         };
 
-        if entry.coverage_build_id.as_ref().is_some_and(|id| !self.cached_builds.contains_key(id)) {
+        let coverage_build = entry.coverage_builds.get(profile);
+        if coverage_build.is_some_and(|id| !self.cached_builds.contains_key(id)) {
             return Err("missing coverage build info");
         }
 
         // An instrumented profile gives every Solidity file a coverage map, which a file compiled
         // with another profile lacks.
-        if entry.coverage_build_id.is_none()
+        if coverage_build.is_none()
             && file.extension().is_some_and(|extension| extension == "sol")
             && self
                 .cache
@@ -1220,13 +1221,6 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             }
         }
 
-        // Files without artifacts have an output only in instrumented builds: their coverage maps.
-        // So they recompile when a dirty profile was instrumented, or when an instrumented profile
-        // is added, which includes dirty profiles.
-        let mut coverage_changed = dirty_profiles.iter().any(|profile| {
-            self.cache.profiles.get(profile).is_some_and(|settings| settings.instruments_coverage())
-        });
-
         for profile in &dirty_profiles {
             trace!(profile, "removing dirty profile and artifacts");
             self.cache.profiles.remove(profile);
@@ -1242,21 +1236,14 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         for (profile, settings) in existing_profiles {
             if !self.cache.profiles.contains_key(profile) {
                 trace!(profile, "adding new profile");
-                coverage_changed |= settings.instruments_coverage();
                 self.cache.profiles.insert(profile.to_string(), settings.clone());
             }
         }
 
         self.cache.files.retain(|_, entry| {
-            // keep entries which already had no artifacts; a settings change recompiles those with
-            // a coverage map, or all of them when instrumentation is involved, because the map
-            // depends on the settings
-            if !dirty_profiles.is_empty() || coverage_changed {
-                let had_map = entry.coverage_build_id.take().is_some();
-                if (had_map || coverage_changed) && entry.artifacts.is_empty() {
-                    entry.seen_by_compiler = false;
-                }
-            }
+            // a missing map recompiles the file when an instrumented profile selects it
+            entry.coverage_builds.retain(|profile, _| !dirty_profiles.contains(profile));
+            // keep entries which already had no artifacts
             if entry.artifacts.is_empty() {
                 return true;
             }
@@ -1741,7 +1728,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     pub fn consume<A>(
         self,
         written_artifacts: &Artifacts<A>,
-        written_build_infos: &Vec<RawBuildInfo<C::Language>>,
+        written_output: &AggregatedCompilerOutput<C>,
         write_to_disk: bool,
     ) -> Result<(Artifacts<A>, Builds<C::Language>, GraphEdges<C::Parser>)>
     where
@@ -1815,26 +1802,31 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
 
         // A recompiled file drops its reference to missing build info; a new coverage map sets it
         // again. Files outside this compilation keep theirs and rebuild when requested.
+        let written_build_infos = &written_output.build_infos;
         for path in
             written_build_infos.iter().flat_map(|b| b.build_context.source_id_to_path.values())
         {
-            if let Some(entry) = cache.files.get_mut(&project.root().join(path))
-                && entry
-                    .coverage_build_id
-                    .as_ref()
-                    .is_some_and(|id| !cached_builds.contains_key(id))
-            {
-                entry.coverage_build_id = None;
+            if let Some(entry) = cache.files.get_mut(&project.root().join(path)) {
+                entry.coverage_builds.retain(|_, id| cached_builds.contains_key(id));
             }
         }
+        // Every build compiles at least one source, which records the build's profile.
+        let profiles = written_output
+            .sources
+            .0
+            .values()
+            .flatten()
+            .map(|source| (source.build_id.as_str(), source.profile.as_str()))
+            .collect::<HashMap<_, _>>();
         for build_info in written_build_infos {
             cache.builds.insert(build_info.id.clone());
             let context = &build_info.build_context;
+            let Some(&profile) = profiles.get(build_info.id.as_str()) else { continue };
             for source_id in context.coverage.keys() {
                 if let Some(path) = context.source_id_to_path.get(source_id)
                     && let Some(entry) = cache.files.get_mut(&project.root().join(path))
                 {
-                    entry.coverage_build_id = Some(build_info.id.clone());
+                    entry.coverage_builds.insert(profile.to_owned(), build_info.id.clone());
                 }
             }
         }
@@ -2200,7 +2192,7 @@ mod tests {
                     version_requirement: None,
                     artifacts: Default::default(),
                     seen_by_compiler: true,
-                    coverage_build_id: None,
+                    coverage_builds: BTreeMap::new(),
                 },
             );
         }
@@ -2249,7 +2241,7 @@ mod tests {
                 version_requirement: None,
                 artifacts: Default::default(),
                 seen_by_compiler: true,
-                coverage_build_id: Some("coverage".to_owned()),
+                coverage_builds: BTreeMap::from([("default".to_owned(), "coverage".to_owned())]),
             },
         );
         for id in ["coverage", "stale"] {

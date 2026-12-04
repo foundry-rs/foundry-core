@@ -4707,8 +4707,8 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
             serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         let entry = &mut cache["files"]["src/Free.sol"];
         match id {
-            Some(id) => entry["coverageBuildId"] = id.into(),
-            None => assert!(entry.get("coverageBuildId").is_none()),
+            Some(id) => entry["coverageBuilds"] = serde_json::json!({ "default": id }),
+            None => assert!(entry.get("coverageBuilds").is_none()),
         }
         fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
         cache["builds"]
@@ -4732,11 +4732,10 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
     let build_info = tmp.paths().build_infos.join(&build_id).with_extension("json");
     assert!(build_info.is_file());
 
-    // A settings change recompiles the file and drops its old coverage build info, also from the
-    // output of that build.
+    // A settings change drops the profile's old coverage build info, also from the output of that
+    // build.
     tmp.project_mut().settings.solc.optimizer.enabled = Some(true);
     let compiled = tmp.compile().unwrap();
-    assert!(!compiled.is_unchanged());
     assert!(compiled.builds().all(|(id, _)| *id != build_id));
     set_coverage_build_id(None);
     assert!(!build_info.exists());
@@ -4744,17 +4743,26 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
 
 #[test]
 fn new_instrumented_profile_recompiles_artifactless_files() {
-    selecting_instrumented_profile_recompiles_artifactless_files(false);
+    selecting_instrumented_profile_recompiles_artifactless_files(false, false);
 }
 
 #[test]
 fn existing_instrumented_profile_recompiles_artifactless_files() {
-    selecting_instrumented_profile_recompiles_artifactless_files(true);
+    selecting_instrumented_profile_recompiles_artifactless_files(true, false);
+}
+
+#[test]
+fn other_instrumented_profile_recompiles_artifactless_files() {
+    selecting_instrumented_profile_recompiles_artifactless_files(true, true);
 }
 
 /// A file without artifacts that starts selecting an instrumented profile, which exists from the
-/// first build when `existing` is set, compiles again to get its coverage map.
-fn selecting_instrumented_profile_recompiles_artifactless_files(existing: bool) {
+/// first build when `existing` is set, compiles again to get its coverage map. With
+/// `instrumented`, the file first has a map from the instrumented default profile.
+fn selecting_instrumented_profile_recompiles_artifactless_files(
+    existing: bool,
+    instrumented: bool,
+) {
     /// Records whether the free-function file reaches the compiler, and drops the Solar settings
     /// that solc rejects.
     #[derive(Debug)]
@@ -4778,8 +4786,13 @@ fn selecting_instrumented_profile_recompiles_artifactless_files(existing: bool) 
     }
 
     let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.project_mut().build_info = true;
     // Without AST output, a file of free functions produces no artifacts.
     tmp.project_mut().settings.solc.output_selection = OutputSelection::default_output_selection();
+    if instrumented {
+        tmp.project_mut().settings.solc.settings.solar =
+            Some(SolarSettings { unstable: vec!["instrument-coverage".into()] });
+    }
     let free = tmp
         .add_source(
             "Free",
@@ -4806,6 +4819,13 @@ fn selecting_instrumented_profile_recompiles_artifactless_files(existing: bool) 
         seen.load(Ordering::Relaxed)
     };
     assert!(compiles_free(&tmp));
+    // Solc emits no coverage map, so give the file one from the default profile's build.
+    let cache_path = tmp.project().cache_path().to_path_buf();
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    cache["files"]["src/Free.sol"]["coverageBuilds"] =
+        serde_json::json!({ "default": cache["builds"][0] });
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
     assert!(!compiles_free(&tmp));
 
     // An instrumented profile that the file selects gives it a coverage map.
@@ -4849,7 +4869,8 @@ fn coverage_build_info_outside_compilation_survives() {
 
     // Only B's coverage reference keeps the build info now.
     let build_id = edit_cache(&|cache| {
-        cache["files"]["src/B.sol"]["coverageBuildId"] = cache["builds"][0].clone();
+        cache["files"]["src/B.sol"]["coverageBuilds"] =
+            serde_json::json!({ "default": cache["builds"][0] });
     })["builds"][0]
         .clone();
     fs::remove_file(contract).unwrap();
@@ -4858,12 +4879,12 @@ fn coverage_build_info_outside_compilation_survives() {
     // A's coverage build info is gone, so no cached build info can be read.
     edit_cache(&|cache| {
         cache["builds"].as_array_mut().unwrap().push("gone".into());
-        cache["files"]["src/A.sol"]["coverageBuildId"] = "gone".into();
+        cache["files"]["src/A.sol"]["coverageBuilds"] = serde_json::json!({ "default": "gone" });
     });
     tmp.project().compile_file(a).unwrap().assert_success();
     let cache = edit_cache(&|_| {});
-    assert!(cache["files"]["src/A.sol"].get("coverageBuildId").is_none());
-    assert_eq!(cache["files"]["src/B.sol"]["coverageBuildId"], build_id);
+    assert!(cache["files"]["src/A.sol"].get("coverageBuilds").is_none());
+    assert_eq!(cache["files"]["src/B.sol"]["coverageBuilds"]["default"], build_id);
     let build_info = tmp.paths().build_infos.join(build_id.as_str().unwrap());
     assert!(build_info.with_extension("json").is_file());
 }
