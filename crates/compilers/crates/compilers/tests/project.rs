@@ -4753,6 +4753,17 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
     let [build_id] = <[_; 1]>::try_from(set_coverage_build_id(None)).unwrap();
     assert!(tmp.compile().unwrap().is_unchanged());
 
+    // So does one under a profile that the file no longer selects, whose missing build info
+    // otherwise fails every later read of the cached build infos.
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    cache["files"]["src/Free.sol"]["coverageBuilds"] = serde_json::json!({ "coverage": "gone" });
+    cache["builds"].as_array_mut().unwrap().push("gone".into());
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(!tmp.compile().unwrap().is_unchanged());
+    assert!(tmp.compile().unwrap().is_unchanged());
+    let [build_id] = <[_; 1]>::try_from(set_coverage_build_id(None)).unwrap();
+
     // Only the coverage reference keeps the build info now.
     fs::remove_file(contract).unwrap();
     set_coverage_build_id(Some(&build_id));

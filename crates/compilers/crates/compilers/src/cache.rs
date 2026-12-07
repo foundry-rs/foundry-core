@@ -1013,10 +1013,12 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             return Err("missing cache entry");
         };
 
-        let coverage_build = entry.coverage_builds.get(profile);
-        if coverage_build.is_some_and(|id| !self.cached_builds.contains_key(id)) {
+        // A reference to a missing build info stays until the file recompiles, and every build
+        // reads all build infos, so check the maps of every profile.
+        if entry.coverage_builds.values().any(|id| !self.cached_builds.contains_key(id)) {
             return Err("missing coverage build info");
         }
+        let coverage_build = entry.coverage_builds.get(profile);
 
         // An instrumented profile gives every Solidity file a coverage map, which a file compiled
         // with another profile lacks.
