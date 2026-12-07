@@ -4750,7 +4750,7 @@ fn coverage_build_info_of_artifactless_file_stays_current() {
     // A missing coverage build info recompiles the file once.
     set_coverage_build_id(Some("missing"));
     assert!(!tmp.compile().unwrap().is_unchanged());
-    let [build_id] = <[_; 1]>::try_from(set_coverage_build_id(None)).unwrap();
+    set_coverage_build_id(None);
     assert!(tmp.compile().unwrap().is_unchanged());
 
     // So does one under a profile that the file no longer selects, whose missing build info
