@@ -581,8 +581,11 @@ impl<'a, C: Compiler<CompilerContract = Contract>> ProjectCompiler<'a, Configura
                     return Ok(output);
                 }
             };
-            let (normal_artifacts, normal_builds, edges) =
-                cache.consume(&Artifacts::default(), &Vec::new(), false)?;
+            let (normal_artifacts, normal_builds, edges) = cache.consume(
+                &Artifacts::default(),
+                &AggregatedCompilerOutput::default(),
+                false,
+            )?;
             let mut cache = ArtifactsCache::with_storage(
                 project,
                 edges,
@@ -903,7 +906,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         trace!(?disk_output, cache_path=?project.cache_path(), "prepare writing cache file");
 
         let (cached_artifacts, cached_builds, edges) =
-            cache.consume(&compiled_artifacts, &output.build_infos, disk_output.is_write())?;
+            cache.consume(&compiled_artifacts, &output, disk_output.is_write())?;
 
         if !project.no_compile {
             project.artifacts_handler().handle_cached_artifacts(&cached_artifacts)?;
@@ -1133,10 +1136,12 @@ impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
         }
         cache.apply_native_dependency_updates(preprocessor_state.into_updates());
 
-        let results = if let Some(num_jobs) = jobs_cnt {
-            compile_parallel(&project.compiler, jobs, num_jobs)
-        } else {
-            compile_sequential(&project.compiler, jobs)
+        // A cached build has no jobs. Do not spawn a thread pool for it.
+        let results = match jobs_cnt {
+            Some(num_jobs) if !jobs.is_empty() => {
+                compile_parallel(&project.compiler, jobs, num_jobs)
+            }
+            _ => compile_sequential(&project.compiler, jobs),
         }?;
 
         let mut aggregated = AggregatedCompilerOutput::default();

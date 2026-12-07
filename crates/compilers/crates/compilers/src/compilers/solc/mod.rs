@@ -524,6 +524,7 @@ impl CompilerSettings for SolcSettings {
                     via_ssa_cfg,
                     experimental,
                     debug,
+                    solar,
                     libraries,
                 },
             ..
@@ -539,6 +540,7 @@ impl CompilerSettings for SolcSettings {
             && *via_ssa_cfg == other.settings.via_ssa_cfg
             && *experimental == other.settings.experimental
             && *debug == other.settings.debug
+            && *solar == other.settings.solar
             && *libraries == other.settings.libraries
             && output_selection.is_subset_of(&other.settings.output_selection)
             && self.cli_settings.extra_args == other.cli_settings.extra_args
@@ -583,6 +585,13 @@ impl CompilerSettings for SolcSettings {
             .is_none_or(|min| min == 0 || self.optimizer.enabled.unwrap_or_default());
 
         satisfies
+    }
+
+    fn instruments_coverage(&self) -> bool {
+        self.settings
+            .solar
+            .as_ref()
+            .is_some_and(|solar| solar.unstable.iter().any(|flag| flag == "instrument-coverage"))
     }
 }
 
@@ -647,6 +656,14 @@ impl SourceParser for SolParser {
         &mut self,
         sources: &mut Sources,
     ) -> Result<Vec<(PathBuf, Node<Self::ParsedSource>)>> {
+        // The first parse builds the session's thread pool. A worker parses whole files, so
+        // workers beyond the number of input files only spawn, wake up and spin, which costs
+        // more than the parse itself in a small project. Do not cap the pool at one thread:
+        // solar runs such a pool on the current thread, which ties the session to this thread.
+        if self.compiler.sess().source_map().is_empty() && sources.len() > 1 {
+            let threads = self.compiler.sess().threads().min(sources.len());
+            self.compiler.sess_mut().opts.threads = threads.into();
+        }
         self.compiler.enter_mut(|compiler| {
             let mut pcx = compiler.parse();
             pcx.set_resolve_imports(false);
@@ -813,7 +830,7 @@ mod tests {
         let output = CompilerOutput {
             sources: BTreeMap::from([(
                 "src/file.sol".to_string().into(),
-                SourceFile { id: 1, ast: None },
+                SourceFile { id: 1, ast: None, coverage: None },
             )]),
             contracts: BTreeMap::new(),
             errors: Vec::new(),
@@ -832,9 +849,18 @@ mod tests {
         );
         let output = CompilerOutput {
             sources: BTreeMap::from([
-                ("src//file.sol".to_string().into(), SourceFile { id: 1, ast: None }),
-                ("src/file.sol".to_string().into(), SourceFile { id: 2, ast: None }),
-                ("generated.sol".to_string().into(), SourceFile { id: 3, ast: None }),
+                (
+                    "src//file.sol".to_string().into(),
+                    SourceFile { id: 1, ast: None, coverage: None },
+                ),
+                (
+                    "src/file.sol".to_string().into(),
+                    SourceFile { id: 2, ast: None, coverage: None },
+                ),
+                (
+                    "generated.sol".to_string().into(),
+                    SourceFile { id: 3, ast: None, coverage: None },
+                ),
             ]),
             contracts: BTreeMap::from([
                 (
