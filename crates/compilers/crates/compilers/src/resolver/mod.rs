@@ -880,8 +880,10 @@ impl<P: SourceParser> Graph<P> {
             };
 
             if all_versions.is_empty() && !nodes.is_empty() {
+                let mode = if project.offline { " in offline mode" } else { "" };
                 return Err(SolcError::msg(format!(
-                    "Found {language} sources, but no compiler versions are available for it"
+                    "Found {language} sources, but no compiler is available{mode}. \
+                     Install a compatible compiler or configure its executable path."
                 )));
             }
 
@@ -1184,6 +1186,39 @@ enum SourceVersionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compilers::multi::{MultiCompiler, MultiCompilerParser};
+
+    #[test]
+    fn unavailable_compiler_suggests_installing_or_configuring_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        std::fs::create_dir_all(&paths.sources).unwrap();
+        std::fs::write(
+            paths.sources.join("Example.vy"),
+            "# pragma version >=0.4.0\n@external\ndef answer() -> uint256:\n    return 42\n",
+        )
+        .unwrap();
+        let compiler = MultiCompiler { solc: None, vyper: None };
+        let mut project = Project::builder().paths(paths).build(compiler).unwrap();
+
+        for (offline, expected) in [
+            (
+                false,
+                "Found Vyper sources, but no compiler is available. Install a compatible compiler or configure its executable path.",
+            ),
+            (
+                true,
+                "Found Vyper sources, but no compiler is available in offline mode. Install a compatible compiler or configure its executable path.",
+            ),
+        ] {
+            project.offline = offline;
+            let graph = Graph::<MultiCompilerParser>::resolve(&project.paths).unwrap();
+            let Err(SolcError::Message(message)) = graph.get_input_node_versions(&project) else {
+                panic!("expected a missing-compiler diagnostic");
+            };
+            assert_eq!(message, expected);
+        }
+    }
 
     #[test]
     fn batched_imports_preserve_order_cycles_and_missing_files() {
