@@ -1,6 +1,12 @@
 # foundry-core
 
-Core libraries extracted from [Foundry](https://github.com/foundry-rs/foundry), published as standalone crates.
+> [!IMPORTANT]
+> These crates moved back into [Foundry](https://github.com/foundry-rs/foundry) in
+> [foundry-rs/foundry#19080](https://github.com/foundry-rs/foundry/pull/19080), and this repository is archived.
+> Open issues and pull requests in [foundry-rs/foundry](https://github.com/foundry-rs/foundry) instead.
+> The crates keep their names and versions on crates.io and are released from there with Foundry.
+
+Core libraries of [Foundry](https://github.com/foundry-rs/foundry), published as standalone crates.
 
 ## Crates
 
@@ -13,14 +19,14 @@ Core libraries extracted from [Foundry](https://github.com/foundry-rs/foundry), 
 - [`foundry-fork-db`] - Fork database used by Foundry
 - [`foundry-wallets`] - Wallet management and signing support
 
-[`foundry-compilers`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/compilers
-[`foundry-compilers-artifacts`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/compilers/crates/artifacts/artifacts
-[`foundry-compilers-artifacts-solc`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/compilers/crates/artifacts/solc
-[`foundry-compilers-artifacts-vyper`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/compilers/crates/artifacts/vyper
-[`foundry-compilers-core`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/compilers/crates/core
-[`foundry-block-explorers`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/block-explorers
-[`foundry-fork-db`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/fork-db
-[`foundry-wallets`]: https://github.com/foundry-rs/foundry-core/tree/main/crates/wallets
+[`foundry-compilers`]: https://github.com/foundry-rs/foundry/tree/master/crates/compilers
+[`foundry-compilers-artifacts`]: https://github.com/foundry-rs/foundry/tree/master/crates/compilers/crates/artifacts/artifacts
+[`foundry-compilers-artifacts-solc`]: https://github.com/foundry-rs/foundry/tree/master/crates/compilers/crates/artifacts/solc
+[`foundry-compilers-artifacts-vyper`]: https://github.com/foundry-rs/foundry/tree/master/crates/compilers/crates/artifacts/vyper
+[`foundry-compilers-core`]: https://github.com/foundry-rs/foundry/tree/master/crates/compilers/crates/core
+[`foundry-block-explorers`]: https://github.com/foundry-rs/foundry/tree/master/crates/block-explorers
+[`foundry-fork-db`]: https://github.com/foundry-rs/foundry/tree/master/crates/fork-db
+[`foundry-wallets`]: https://github.com/foundry-rs/foundry/tree/master/crates/wallets
 
 ## Supported Rust Versions (MSRV)
 
