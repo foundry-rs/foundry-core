@@ -36,8 +36,10 @@ Note that the MSRV is not increased automatically, and only as part of a minor r
 
 ## Contributing
 
-Contributions go to [foundry-rs/foundry](https://github.com/foundry-rs/foundry); see its
-[CONTRIBUTING.md](https://github.com/foundry-rs/foundry/blob/master/CONTRIBUTING.md).
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines.
+
+Pull requests will not be merged unless CI passes, so please ensure that your
+contribution follows the linting rules and passes clippy.
 
 #### License
 
