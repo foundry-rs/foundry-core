@@ -55,13 +55,13 @@ impl<N: Network> BrowserWalletServer<N> {
 
     /// Start the server and open browser.
     pub async fn start(&mut self) -> Result<(), BrowserWalletError> {
-        let router = build_router(self.state.clone(), self.port).await;
-
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| BrowserWalletError::ServerError(e.to_string()))?;
         self.port = listener.local_addr().unwrap().port();
+
+        let router = build_router(self.state.clone(), self.port).await;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         *self.shutdown_tx.lock().await = Some(shutdown_tx);
@@ -76,7 +76,7 @@ impl<N: Network> BrowserWalletServer<N> {
         });
 
         if self.open_browser {
-            webbrowser::open(&format!("http://127.0.0.1:{}", self.port)).map_err(|e| {
+            webbrowser::open(&self.url()).map_err(|e| {
                 BrowserWalletError::ServerError(format!("Failed to open browser: {e}"))
             })?;
         }
@@ -113,6 +113,12 @@ impl<N: Network> BrowserWalletServer<N> {
     /// Get the session token.
     pub fn session_token(&self) -> &str {
         self.state.session_token()
+    }
+
+    /// The URL that opens the wallet app, with the session token in the fragment, which browsers
+    /// never send to the server.
+    pub(crate) fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/#token={}", self.port, self.session_token())
     }
 
     /// Check if a wallet is connected.

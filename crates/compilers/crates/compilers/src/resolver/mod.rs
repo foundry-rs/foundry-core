@@ -214,6 +214,11 @@ impl<P: SourceParser> GraphEdges<P> {
         }
     }
 
+    /// Returns true if the given file is a node of the graph.
+    pub fn contains(&self, file: &Path) -> bool {
+        self.indices.contains_key(file)
+    }
+
     /// Returns the id of the given file
     pub fn node_id(&self, file: &Path) -> usize {
         self.indices[file]
@@ -1204,6 +1209,15 @@ mod tests {
             graph.edges.unresolved_imports,
             HashSet::from([(PathBuf::from("../lib/Missing.sol"), root)])
         );
+
+        // A parse of one input file must not tie the session's thread pool to this thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            graph.parser().compiler().enter(|_| ());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("session is unusable from another thread");
 
         let mut parser = <SolParser as SourceParser>::new(paths.with_language_ref());
         let missing = paths.root.join("Missing.sol");

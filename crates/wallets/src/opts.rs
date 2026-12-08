@@ -44,7 +44,8 @@ pub type MaybeTempoWallet = ();
 /// 5. AWS KMS
 /// 6. Google Cloud KMS
 /// 7. Turnkey
-/// 8. Browser wallet
+/// 8. Azure Key Vault
+/// 9. Browser wallet
 #[derive(Clone, Debug, Default, Serialize, Parser)]
 #[command(next_help_heading = "Wallet options", about = None, long_about = None)]
 pub struct WalletOpts {
@@ -99,7 +100,8 @@ pub struct WalletOpts {
         long = "password-file",
         help_heading = "Wallet options - keystore",
         value_name = "PASSWORD_FILE",
-        env = "ETH_PASSWORD"
+        env = "ETH_PASSWORD",
+        hide_env_values = true
     )]
     pub keystore_password_file: Option<String>,
 
@@ -135,6 +137,16 @@ pub struct WalletOpts {
     #[arg(long, help_heading = "Wallet options - remote", hide = !cfg!(feature = "turnkey"))]
     pub turnkey: bool,
 
+    /// Use Azure Key Vault.
+    ///
+    /// Ensure the AZURE_KEY_VAULT_KEY_ID environment variable is set to the key identifier, e.g.
+    /// `https://<vault>.vault.azure.net/keys/<name>/<version>`. Without a version, the latest
+    /// version is used, so the address changes when the key is rotated.
+    ///
+    /// See: <https://learn.microsoft.com/azure/key-vault/keys/about-keys>
+    #[arg(long, help_heading = "Wallet options - remote", hide = !cfg!(feature = "azure-key-vault"))]
+    pub azure: bool,
+
     /// Tempo access key private key.
     ///
     /// When set, the transaction is signed with this access key on behalf of
@@ -144,6 +156,7 @@ pub struct WalletOpts {
         help_heading = "Wallet options - Tempo",
         value_name = "PRIVATE_KEY",
         env = "TEMPO_ACCESS_KEY",
+        hide_env_values = true,
         hide = !cfg!(feature = "tempo")
     )]
     pub tempo_access_key: Option<String>,
@@ -214,6 +227,9 @@ impl WalletOpts {
                 eyre::eyre!("TURNKEY_ADDRESS could not be parsed as an Ethereum address")
             })?;
             WalletSigner::from_turnkey(api_private_key, organization_id, address)?
+        } else if self.azure {
+            let key_id = get_env("AZURE_KEY_VAULT_KEY_ID")?;
+            WalletSigner::from_azure(key_id).await?
         } else if let Some(raw_wallet) = self.raw.signer()? {
             raw_wallet
         } else if let Some(path) = utils::maybe_get_keystore_path(
@@ -262,6 +278,7 @@ flag to set your key via:
 --aws
 --gcp
 --turnkey
+--azure
 --trezor
 --ledger
 --browser
@@ -285,8 +302,10 @@ impl From<RawWalletOpts> for WalletOpts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MultiWalletOpts;
     #[allow(redundant_imports)]
     use alloy_signer::Signer;
+    use clap::CommandFactory;
     use std::{path::Path, str::FromStr};
 
     #[cfg(feature = "tempo")]
@@ -335,6 +354,7 @@ mod tests {
             aws: false,
             gcp: false,
             turnkey: false,
+            azure: false,
             tempo_access_key: None,
             tempo_root_account: None,
         };
@@ -410,5 +430,37 @@ mod tests {
             Address::from_str("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266").unwrap()
         );
         assert!(no_wallet.is_ok());
+    }
+
+    #[test]
+    fn help_hides_secret_env_values() {
+        const CHILD_MODE: &str = "FOUNDRY_WALLETS_HELP_TEST";
+        if std::env::var_os(CHILD_MODE).is_some() {
+            for mut cmd in [WalletOpts::command(), MultiWalletOpts::command()] {
+                println!("{}\n{}", cmd.render_help(), cmd.render_long_help());
+            }
+            return;
+        }
+
+        // Set the secrets in a child process so other tests in this process do not see them.
+        let secrets = [
+            (
+                "TEMPO_ACCESS_KEY",
+                "0x59c6995e998f97a5a004497e5da3b5d2b2b66a87f064d39c44da0b6d6e4f8ff0",
+            ),
+            ("ETH_PASSWORD", "/secret/password-file"),
+        ];
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "opts::tests::help_hides_secret_env_values", "--nocapture"])
+            .env(CHILD_MODE, "1")
+            .envs(secrets)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("ETH_PASSWORD"), "help was not rendered:\n{help}");
+        for (key, value) in secrets {
+            assert!(!help.contains(value), "{key} value leaked in help:\n{help}");
+        }
     }
 }

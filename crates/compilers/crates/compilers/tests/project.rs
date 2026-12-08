@@ -25,7 +25,8 @@ use foundry_compilers_artifacts::{
     BytecodeHash, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion, FunctionDebugData,
     Libraries, MethodDoc,
     ModelCheckerEngine::CHC,
-    ModelCheckerSettings, Settings, Severity, SolcInput, Source, Sources, UserDoc, UserDocNotice,
+    ModelCheckerSettings, Settings, Severity, SolarSettings, SolcInput, Source, Sources, UserDoc,
+    UserDocNotice,
     output_selection::{
         BytecodeOutputSelection, ContractOutputSelection, DeployedBytecodeOutputSelection,
         OutputSelection,
@@ -47,7 +48,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use svm::{Platform, platform};
@@ -2109,6 +2110,68 @@ fn can_compile_dapp_invalidate_changed_cached_imports() {
         unchanged.assert_success();
         assert!(unchanged.is_unchanged());
     }
+}
+
+#[test]
+fn can_compile_dapp_detect_changes_in_file_remapped_imports() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project
+        .paths_mut()
+        .remappings
+        .push(Remapping::from_str("lib/dep/Math.sol=src/Math.sol").unwrap());
+
+    project.add_lib("dep/Math", "pragma solidity ^0.8.10; contract Math {}").unwrap();
+    project
+        .add_lib("dep/Lib", "pragma solidity ^0.8.10; import './Math.sol'; contract Lib is Math {}")
+        .unwrap();
+    project
+        .add_source(
+            "UsesLib",
+            "pragma solidity ^0.8.10; import '../lib/dep/Lib.sol'; contract UsesLib is Lib {}",
+        )
+        .unwrap();
+    project.add_source("Math", "pragma solidity ^0.8.10; contract Math {}").unwrap();
+    project.compile().unwrap().assert_success();
+    assert!(project.compile().unwrap().is_unchanged());
+
+    project.add_source("Math", "pragma solidity ^0.8.10; contract Math { uint256 x; }").unwrap();
+    let compiled = project.compile().unwrap();
+    compiled.assert_success();
+    assert!(compiled.compiled_artifacts().find_first("UsesLib").is_some());
+
+    let cache = CompilerCache::<MultiCompilerSettings>::read(project.cache_path()).unwrap();
+    assert_eq!(
+        cache.files[Path::new("lib/dep/Lib.sol")].imports,
+        BTreeSet::from([PathBuf::from("src/Math.sol")])
+    );
+
+    // A change to a remapped import that only exists in memory recompiles its importers.
+    project.paths_mut().remappings.push(Remapping::from_str("mem/=lib/mem/").unwrap());
+    project
+        .add_source(
+            "UsesMem",
+            "pragma solidity ^0.8.10; import 'mem/Value.sol'; contract UsesMem { function value() external pure returns (uint256) { return VALUE; } }",
+        )
+        .unwrap();
+    let in_memory = project.root().join("lib/mem/Value.sol");
+    let compile = |value: u32| {
+        let mut sources = project.paths().read_input_files().unwrap();
+        sources.insert(
+            in_memory.clone(),
+            Source::new(format!("pragma solidity ^0.8.10; uint256 constant VALUE = {value};")),
+        );
+        let output =
+            ProjectCompiler::with_sources(project.project(), sources).unwrap().compile().unwrap();
+        output.assert_success();
+        output
+    };
+    let before = compile(1);
+    let after = compile(2);
+    assert!(after.compiled_artifacts().find_first("UsesMem").is_some());
+    assert_ne!(
+        before.find_first("UsesMem").unwrap().get_deployed_bytecode_bytes().unwrap(),
+        after.find_first("UsesMem").unwrap().get_deployed_bytecode_bytes().unwrap()
+    );
 }
 
 #[test]
@@ -4648,6 +4711,227 @@ fn can_recompile_unchanged_with_empty_files() {
     assert!(!compiled.is_unchanged());
     assert!(compiled.find_first("A").is_some());
     assert!(compiled.find_first("C").is_some());
+}
+
+#[test]
+fn coverage_build_info_of_artifactless_file_stays_current() {
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.project_mut().build_info = true;
+    // Without AST output, a file of free functions produces no artifacts.
+    tmp.project_mut().settings.solc.output_selection = OutputSelection::default_output_selection();
+    let free = tmp
+        .add_source(
+            "Free",
+            "pragma solidity ^0.8.10; function free() pure returns (uint) { return 1; }",
+        )
+        .unwrap();
+    // Its artifact keeps the first build info alive.
+    let contract = tmp.add_source("C", "pragma solidity ^0.8.10; contract C {}").unwrap();
+    tmp.compile().unwrap().assert_success();
+
+    // A settings change leaves the file alone while it has no coverage map.
+    tmp.project_mut().settings.solc.optimizer.runs = Some(1);
+    let compiled = tmp.compile().unwrap();
+    compiled.assert_success();
+    assert!(compiled.output().sources.find_file(&free).is_none());
+
+    let cache_path = tmp.project().cache_path().to_path_buf();
+    let set_coverage_build_id = |id: Option<&str>| {
+        let mut cache: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        let entry = &mut cache["files"]["src/Free.sol"];
+        match id {
+            Some(id) => entry["coverageBuilds"] = serde_json::json!({ "default": id }),
+            None => assert!(entry.get("coverageBuilds").is_none()),
+        }
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        cache["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // A missing coverage build info recompiles the file once.
+    set_coverage_build_id(Some("missing"));
+    assert!(!tmp.compile().unwrap().is_unchanged());
+    set_coverage_build_id(None);
+    assert!(tmp.compile().unwrap().is_unchanged());
+
+    // So does one under a profile that the file no longer selects, whose missing build info
+    // otherwise fails every later read of the cached build infos.
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    cache["files"]["src/Free.sol"]["coverageBuilds"] = serde_json::json!({ "coverage": "gone" });
+    cache["builds"].as_array_mut().unwrap().push("gone".into());
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(!tmp.compile().unwrap().is_unchanged());
+    assert!(tmp.compile().unwrap().is_unchanged());
+    let [build_id] = <[_; 1]>::try_from(set_coverage_build_id(None)).unwrap();
+
+    // Only the coverage reference keeps the build info now.
+    fs::remove_file(contract).unwrap();
+    set_coverage_build_id(Some(&build_id));
+    assert!(tmp.compile().unwrap().is_unchanged());
+    let build_info = tmp.paths().build_infos.join(&build_id).with_extension("json");
+    assert!(build_info.is_file());
+
+    // A settings change drops the profile's old coverage build info, also from the output of that
+    // build.
+    tmp.project_mut().settings.solc.optimizer.enabled = Some(true);
+    let compiled = tmp.compile().unwrap();
+    assert!(compiled.builds().all(|(id, _)| *id != build_id));
+    set_coverage_build_id(None);
+    assert!(!build_info.exists());
+}
+
+#[test]
+fn new_instrumented_profile_recompiles_artifactless_files() {
+    selecting_instrumented_profile_recompiles_artifactless_files(false, false);
+}
+
+#[test]
+fn existing_instrumented_profile_recompiles_artifactless_files() {
+    selecting_instrumented_profile_recompiles_artifactless_files(true, false);
+}
+
+#[test]
+fn other_instrumented_profile_recompiles_artifactless_files() {
+    selecting_instrumented_profile_recompiles_artifactless_files(true, true);
+}
+
+/// A file without artifacts that starts selecting an instrumented profile, which exists from the
+/// first build when `existing` is set, compiles again to get its coverage map. With
+/// `instrumented`, the file first has a map from the instrumented default profile.
+fn selecting_instrumented_profile_recompiles_artifactless_files(
+    existing: bool,
+    instrumented: bool,
+) {
+    /// Records whether the free-function file reaches the compiler, and drops the Solar settings
+    /// that solc rejects.
+    #[derive(Debug)]
+    struct SeesFree(Arc<AtomicBool>);
+
+    impl Preprocessor<MultiCompiler> for SeesFree {
+        fn preprocess(
+            &self,
+            _compiler: &MultiCompiler,
+            input: &mut MultiCompilerInput,
+            _paths: &ProjectPathsConfig<MultiCompilerLanguage>,
+            _mocks: &mut HashSet<PathBuf>,
+        ) -> foundry_compilers::error::Result<()> {
+            let MultiCompilerInput::Solc(input) = input else { return Ok(()) };
+            if input.input.sources.contains_key(Path::new("src/Free.sol")) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+            input.input.settings.solar = None;
+            Ok(())
+        }
+    }
+
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.project_mut().build_info = true;
+    // Without AST output, a file of free functions produces no artifacts.
+    tmp.project_mut().settings.solc.output_selection = OutputSelection::default_output_selection();
+    if instrumented {
+        tmp.project_mut().settings.solc.settings.solar =
+            Some(SolarSettings { unstable: vec!["instrument-coverage".into()] });
+    }
+    let free = tmp
+        .add_source(
+            "Free",
+            "pragma solidity ^0.8.10; function free() pure returns (uint) { return 1; }",
+        )
+        .unwrap();
+    tmp.add_source("C", "pragma solidity ^0.8.10; contract C {}").unwrap();
+    let mut coverage = tmp.project().settings.clone();
+    coverage.solc.optimizer.enabled = Some(true);
+    coverage.solc.optimizer.runs = Some(10000);
+    coverage.solc.settings.solar =
+        Some(SolarSettings { unstable: vec!["instrument-coverage".into()] });
+    if existing {
+        tmp.project_mut().additional_settings.insert("coverage".to_string(), coverage.clone());
+    }
+    let compiles_free = |tmp: &TempProject<MultiCompiler>| {
+        let seen = Arc::new(AtomicBool::new(false));
+        ProjectCompiler::new(tmp.project())
+            .unwrap()
+            .with_preprocessor(SeesFree(seen.clone()))
+            .compile()
+            .unwrap()
+            .assert_success();
+        seen.load(Ordering::Relaxed)
+    };
+    assert!(compiles_free(&tmp));
+    // Solc emits no coverage map, so give the file one from the default profile's build.
+    let cache_path = tmp.project().cache_path().to_path_buf();
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    cache["files"]["src/Free.sol"]["coverageBuilds"] =
+        serde_json::json!({ "default": cache["builds"][0] });
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(!compiles_free(&tmp));
+
+    // An instrumented profile that the file selects gives it a coverage map.
+    tmp.project_mut().additional_settings.insert("coverage".to_string(), coverage);
+    tmp.project_mut().restrictions.insert(
+        free,
+        RestrictionsWithVersion {
+            restrictions: MultiCompilerRestrictions {
+                solc: SolcRestrictions {
+                    optimizer_runs: Restriction { min: Some(10000), ..Default::default() },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            version: None,
+        },
+    );
+    assert!(compiles_free(&tmp));
+}
+
+#[test]
+fn coverage_build_info_outside_compilation_survives() {
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.project_mut().build_info = true;
+    // Without AST output, a file of free functions produces no artifacts.
+    tmp.project_mut().settings.solc.output_selection = OutputSelection::default_output_selection();
+    let a = tmp.add_source("A", "pragma solidity ^0.8.10; function a() pure {}").unwrap();
+    tmp.add_source("B", "pragma solidity ^0.8.10; function b() pure {}").unwrap();
+    // Its artifact keeps the first build info alive.
+    let contract = tmp.add_source("C", "pragma solidity ^0.8.10; contract C {}").unwrap();
+    tmp.compile().unwrap().assert_success();
+
+    let cache_path = tmp.project().cache_path().to_path_buf();
+    let edit_cache = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut cache: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        edit(&mut cache);
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        cache
+    };
+
+    // Only B's coverage reference keeps the build info now.
+    let build_id = edit_cache(&|cache| {
+        cache["files"]["src/B.sol"]["coverageBuilds"] =
+            serde_json::json!({ "default": cache["builds"][0] });
+    })["builds"][0]
+        .clone();
+    fs::remove_file(contract).unwrap();
+    assert!(tmp.compile().unwrap().is_unchanged());
+
+    // A's coverage build info is gone, so no cached build info can be read.
+    edit_cache(&|cache| {
+        cache["builds"].as_array_mut().unwrap().push("gone".into());
+        cache["files"]["src/A.sol"]["coverageBuilds"] = serde_json::json!({ "default": "gone" });
+    });
+    tmp.project().compile_file(a).unwrap().assert_success();
+    let cache = edit_cache(&|_| {});
+    assert!(cache["files"]["src/A.sol"].get("coverageBuilds").is_none());
+    assert_eq!(cache["files"]["src/B.sol"]["coverageBuilds"]["default"], build_id);
+    let build_info = tmp.paths().build_infos.join(build_id.as_str().unwrap());
+    assert!(build_info.with_extension("json").is_file());
 }
 
 #[test]
@@ -8285,7 +8569,8 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     let mut settings = SolcSettings { settings, ..Default::default() };
     settings.cli_settings.base_path = Some(root.clone());
     settings.cli_settings.allow_paths = BTreeSet::from([root]);
-    let solc = SolcCompiler::Specific(Solc::find_or_install(&Version::new(0, 8, 28)).unwrap());
+    let svm_solc = Solc::find_or_install(&Version::new(0, 8, 28)).unwrap();
+    let solc = SolcCompiler::Specific(svm_solc.clone());
     let input = SolcVersionedInput::build(
         sources,
         settings,
@@ -8300,6 +8585,27 @@ fn can_compile_split_output_selection_with_unlisted_import() {
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);
     assert_eq!(parts.contracts, whole.contracts);
+
+    // A binary given by path may be another compiler that reports a solc version, which compiles
+    // the whole input in one run.
+    #[cfg(unix)]
+    {
+        // The script finds its files next to itself, so no path is quoted in its source.
+        let wrapper_dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&svm_solc.solc, wrapper_dir.path().join("real-solc")).unwrap();
+        let wrapper = wrapper_dir.path().join("solc");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$*\" in\n*--standard-json*) echo run >> \"$dir/runs.log\";;\nesac\nexec \"$dir/real-solc\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapped = SolcCompiler::Specific(Solc::new(&wrapper).unwrap());
+        let output = wrapped.compile_with_jobs(&input, 2).unwrap();
+        assert_eq!(output.contracts, whole.contracts);
+        let runs = fs::read_to_string(wrapper_dir.path().join("runs.log")).unwrap();
+        assert_eq!(runs.lines().count(), 1);
+    }
 }
 
 // solc reports error 2449 ("Definition of base has to precede definition of derived contract")

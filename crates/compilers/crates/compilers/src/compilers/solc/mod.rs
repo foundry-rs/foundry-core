@@ -35,6 +35,8 @@ pub use compiler::{SOLC_EXTENSIONS, Solc};
 
 #[cfg(feature = "svm-solc")]
 mod solar_release;
+#[cfg(feature = "svm-solc")]
+mod solar_releases;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "svm-solc", derive(Default))]
@@ -81,10 +83,13 @@ impl Compiler for SolcCompiler {
         solc.include_paths.clone_from(&input.cli_settings.include_paths);
         solc.extra_args.extend_from_slice(&input.cli_settings.extra_args);
 
-        // Only solc is known to produce the same outputs for a split selection.
+        // Only solc is known to produce the same outputs for a split selection, and only svm
+        // installs are known to be solc: other compilers, such as solx, report a solc version
+        // and may already compile in parallel.
         let parts = (jobs > 1 && input.compiler_name() == "Solc")
             .then(|| input.input.split(jobs))
-            .flatten();
+            .flatten()
+            .filter(|_| solc.is_svm_installed());
         let solc_output = match parts {
             Some(mut parts) => {
                 trace!(parts = parts.len(), "compiling output selection in parts");
@@ -528,6 +533,7 @@ impl CompilerSettings for SolcSettings {
                     via_ssa_cfg,
                     experimental,
                     debug,
+                    solar,
                     libraries,
                 },
             ..
@@ -543,8 +549,10 @@ impl CompilerSettings for SolcSettings {
             && *via_ssa_cfg == other.settings.via_ssa_cfg
             && *experimental == other.settings.experimental
             && *debug == other.settings.debug
+            && *solar == other.settings.solar
             && *libraries == other.settings.libraries
             && output_selection.is_subset_of(&other.settings.output_selection)
+            && self.cli_settings.extra_args == other.cli_settings.extra_args
     }
 
     fn with_remappings(mut self, remappings: &[Remapping]) -> Self {
@@ -586,6 +594,13 @@ impl CompilerSettings for SolcSettings {
             .is_none_or(|min| min == 0 || self.optimizer.enabled.unwrap_or_default());
 
         satisfies
+    }
+
+    fn instruments_coverage(&self) -> bool {
+        self.settings
+            .solar
+            .as_ref()
+            .is_some_and(|solar| solar.unstable.iter().any(|flag| flag == "instrument-coverage"))
     }
 }
 
@@ -650,6 +665,14 @@ impl SourceParser for SolParser {
         &mut self,
         sources: &mut Sources,
     ) -> Result<Vec<(PathBuf, Node<Self::ParsedSource>)>> {
+        // The first parse builds the session's thread pool. A worker parses whole files, so
+        // workers beyond the number of input files only spawn, wake up and spin, which costs
+        // more than the parse itself in a small project. Do not cap the pool at one thread:
+        // solar runs such a pool on the current thread, which ties the session to this thread.
+        if self.compiler.sess().source_map().is_empty() && sources.len() > 1 {
+            let threads = self.compiler.sess().threads().min(sources.len());
+            self.compiler.sess_mut().opts.threads = threads.into();
+        }
         self.compiler.enter_mut(|compiler| {
             let mut pcx = compiler.parse();
             pcx.set_resolve_imports(false);
@@ -794,8 +817,8 @@ mod tests {
         AggregatedCompilerOutput,
         buildinfo::RawBuildInfo,
         compilers::{
-            CompilerInput,
-            solc::{SolcCompiler, SolcSettings, SolcVersionedInput},
+            CompilerInput, CompilerSettings,
+            solc::{CliSettings, SolcCompiler, SolcSettings, SolcVersionedInput},
         },
     };
 
@@ -816,7 +839,7 @@ mod tests {
         let output = CompilerOutput {
             sources: BTreeMap::from([(
                 "src/file.sol".to_string().into(),
-                SourceFile { id: 1, ast: None },
+                SourceFile { id: 1, ast: None, coverage: None },
             )]),
             contracts: BTreeMap::new(),
             errors: Vec::new(),
@@ -836,9 +859,18 @@ mod tests {
         );
         let output = CompilerOutput {
             sources: BTreeMap::from([
-                ("src//file.sol".to_string().into(), SourceFile { id: 1, ast: None }),
-                ("src/file.sol".to_string().into(), SourceFile { id: 2, ast: None }),
-                ("generated.sol".to_string().into(), SourceFile { id: 3, ast: None }),
+                (
+                    "src//file.sol".to_string().into(),
+                    SourceFile { id: 1, ast: None, coverage: None },
+                ),
+                (
+                    "src/file.sol".to_string().into(),
+                    SourceFile { id: 2, ast: None, coverage: None },
+                ),
+                (
+                    "generated.sol".to_string().into(),
+                    SourceFile { id: 3, ast: None, coverage: None },
+                ),
             ]),
             contracts: BTreeMap::from([
                 (
@@ -911,7 +943,9 @@ mod tests {
                 sources: names
                     .iter()
                     .zip(1..)
-                    .map(|(name, id)| (name.to_string().into(), SourceFile { id, ast: None }))
+                    .map(|(name, id)| {
+                        (name.to_string().into(), SourceFile { id, ast: None, coverage: None })
+                    })
                     .collect(),
                 contracts: BTreeMap::new(),
                 errors: Vec::new(),
@@ -1024,5 +1058,21 @@ mod tests {
             input.settings_summary().as_deref(),
             Some("optimizer=true, optimizer_runs=777, via_ir=false, evm_version=istanbul")
         );
+    }
+
+    #[test]
+    fn cache_is_invalidated_by_extra_args() {
+        let base = SolcSettings::default();
+        let changed = SolcSettings {
+            cli_settings: CliSettings {
+                extra_args: vec!["--experimental".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(base.can_use_cached(&base.clone()));
+        assert!(!base.can_use_cached(&changed));
+        assert!(!changed.can_use_cached(&base));
     }
 }
